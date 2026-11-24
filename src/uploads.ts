@@ -19,6 +19,9 @@ const ALLOWED_MIME = new Set([
   "text/javascript",
   "application/typescript",
   "text/x-python",
+  "application/zip",
+  "application/x-zip-compressed",
+  "application/x-zip",
   "application/octet-stream",
 ]);
 
@@ -40,6 +43,7 @@ const ALLOWED_EXT = new Set([
   ".jsx",
   ".py",
   ".log",
+  ".zip",
 ]);
 
 function safeBaseName(name: string): string {

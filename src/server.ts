@@ -352,6 +352,26 @@ app.get("/api/events", requireAuth, async (c) => {
       send,
     });
 
+    // Reconnect means "the user is back": bring the Cursor window up right away
+    // instead of waiting for the next message.
+    if (room.status === "ready") {
+      try {
+        if (!(await cursorWindowOpen(room.cdpTitle))) {
+          void ensureRoomWindow(room).catch((err) => {
+            console.warn(
+              `[workspace] reopen on subscribe ${room.id}`,
+              err instanceof Error ? err.message : err,
+            );
+          });
+        }
+      } catch (err) {
+        console.warn(
+          `[workspace] reopen check ${room.id}`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
     const snapshot = await buildSnapshot(room.id);
     await stream.writeSSE({
       event: "snapshot",

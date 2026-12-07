@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, rm, symlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { config } from "./config.js";
 import { closeCursorWindow, cursorWindowOpen, openCursorFolder } from "./cdp/bridge.js";
-import { getPendingDecision, isRoomBusy, roomLastActivityAt } from "./room.js";
+import { getPendingDecision, isRoomBusy, roomHasActiveViewers, roomLastActivityAt } from "./room.js";
 import {
   GENERAL_ROOM_ID,
   getRoom,
@@ -293,6 +293,8 @@ async function closeIdleWindows(): Promise<void> {
   for (const room of rooms) {
     if (room.id === GENERAL_ROOM_ID || !room.removable || room.status !== "ready") continue;
     if (isRoomBusy(room.id) || getPendingDecision(room.id)) continue;
+    // Someone is watching the room: never close the window under them.
+    if (roomHasActiveViewers(room.id)) continue;
     if (now - roomLastActivityAt(room.id) < limitMs) continue;
     if (!(await cursorWindowOpen(room.cdpTitle))) continue;
     console.log(`[workspace] closing idle window id=${room.id}`);

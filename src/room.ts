@@ -108,6 +108,12 @@ export function roomLastActivityAt(roomId: string): number {
   return runtimes.get(roomId)?.lastActivityAt ?? processStartedAt;
 }
 
+/** True while at least one panel (SSE) is connected to the room. */
+export function roomHasActiveViewers(roomId: string): boolean {
+  const room = runtimes.get(roomId);
+  return Boolean(room && room.subscribers.size > 0);
+}
+
 export function getBusyBy(roomId: string): { clientId: string; displayName: string } | null {
   return runtime(roomId).busyBy;
 }

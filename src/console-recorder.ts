@@ -58,9 +58,9 @@ export function isSafeConsoleId(id: string): boolean {
   return SAFE_ID.test(id);
 }
 
-/** Cursor project slug: "/home/x/proj" -> "-home-x-proj". */
+/** Cursor project slug: "/home/x/proj" -> "home-x-proj" (no leading dash). */
 export function slugForFolder(folder: string): string {
-  return folder.replace(/\//g, "-");
+  return folder.replace(/\//g, "-").replace(/^-+/, "");
 }
 
 export function consoleDirFor(roomId: string): string {

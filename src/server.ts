@@ -621,7 +621,9 @@ app.get("/api/console/download", requireAuth, async (c) => {
     return new Response(webStream as unknown as ReadableStream, {
       headers: {
         "Content-Type": resolved.contentType,
-        "Content-Disposition": `attachment; filename="${resolved.downloadName.replace(/"/g, "")}"`,
+        // .log opens inline as a browser text page (user saves via the
+        // browser if wanted); only legacy zip bundles force a download.
+        "Content-Disposition": `${resolved.inline ? "inline" : "attachment"}; filename="${resolved.downloadName.replace(/"/g, "")}"`,
         "Cache-Control": "no-store",
       },
     });

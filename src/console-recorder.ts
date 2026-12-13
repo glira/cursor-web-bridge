@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import {
   closeSync,
   copyFileSync,
@@ -15,7 +14,7 @@ import {
   writeSync,
   appendFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { config } from "./config.js";
 import { updateHistoryConsoleLog, type ConsoleLogMeta } from "./history.js";
 import type { ConsoleChunk, ConsoleRecorderLike } from "./types.js";
@@ -25,9 +24,10 @@ import type { ConsoleChunk, ConsoleRecorderLike } from "./types.js";
  *
  * One recorder per assistant message appends to
  * data/rooms/<roomId>/console/<messageId>.log (fsynced ~1s) so the output
- * survives a bridge crash, and builds a downloadable zip bundle
- * (final-answer.txt + console.log + manifest.json + terminals/ +
- * transcript.jsonl). The .log is an append-only event timeline (audit);
+ * survives a bridge crash, and keeps <messageId>.final-answer.txt (the
+ * canonical reply) next to it. The .log is served inline as text in the
+ * browser (no download, no zip bundle). The .log is an append-only event
+ * timeline (audit);
  * final-answer.txt is the canonical reply text after assistant-replace
  * rewrites, matching the chat bubble. The manifest declares coverage
  * (which sources were actually observed) and gaps instead of failing
@@ -69,7 +69,6 @@ export type ConsoleManifest = {
   terminals: Array<{ path: string; bytes: number }>;
   transcript: string | null;
   coverage?: ConsoleCoverage;
-  bundleError?: string;
   updatedAt: number;
 };
 
@@ -98,10 +97,6 @@ function manifestPathFor(roomId: string, messageId: string): string {
 
 function zipPathFor(roomId: string, messageId: string): string {
   return join(consoleDirFor(roomId), `${messageId}.zip`);
-}
-
-function stagingDirFor(roomId: string, messageId: string): string {
-  return join(consoleDirFor(roomId), `${messageId}.bundle`);
 }
 
 function transcriptCopyFor(roomId: string, messageId: string): string {
@@ -415,7 +410,7 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     };
   }
 
-  /** End-of-turn seal: footer + bundle. capturing=true keeps the tail open. */
+  /** End-of-turn seal: footer + canonical answer flush. capturing=true keeps the tail open. */
   finalizeTurn(reason: string, capturing: boolean): ConsoleLogMeta {
     if (this.finalClosed) return this.meta();
     this.reason = reason;
@@ -427,7 +422,7 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     } catch {
       // ignore
     }
-    this.buildBundle();
+    this.flushFinalAnswer(true);
     this.writeManifest();
     return this.meta();
   }
@@ -445,7 +440,7 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     } catch {
       // ignore
     }
-    this.buildBundle();
+    this.flushFinalAnswer(true);
     this.finalClosed = true;
     try {
       closeSync(this.fd);
@@ -456,23 +451,6 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     return this.meta();
   }
 
-  buildBundle(): string | null {
-    this.flushFinalAnswer(true);
-    try {
-      fsyncSync(this.fd);
-    } catch {
-      // ignore
-    }
-    const manifest = this.manifest();
-    const result = buildBundleOnDisk(this.roomId, this.messageId, manifest);
-    if (result.error) manifest.bundleError = result.error;
-    try {
-      writeFileSync(manifestPathFor(this.roomId, this.messageId), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    } catch {
-      // ignore
-    }
-    return result.zipPath;
-  }
 }
 
 export async function startRecorder(opts: {
@@ -485,74 +463,6 @@ export async function startRecorder(opts: {
     throw new Error(`console recorder: unsafe id room=${opts.roomId} message=${opts.messageId}`);
   }
   return new ConsoleRecorder(opts);
-}
-
-/** Recreate staging/zip from on-disk state (log + manifest). Returns zip path or error. */
-export function buildBundleOnDisk(
-  roomId: string,
-  messageId: string,
-  manifest: ConsoleManifest,
-): { zipPath: string | null; error?: string } {
-  const logPath = logPathFor(roomId, messageId);
-  if (!existsSync(logPath)) return { zipPath: null, error: "log_missing" };
-  const staging = stagingDirFor(roomId, messageId);
-  rmSync(staging, { recursive: true, force: true });
-  mkdirSync(staging, { recursive: true });
-  copyFileSync(logPath, join(staging, "console.log"));
-  const finalPath = finalAnswerPathFor(roomId, messageId);
-  if (existsSync(finalPath)) {
-    try {
-      copyFileSync(finalPath, join(staging, "final-answer.txt"));
-    } catch {
-      // canonical answer is best-effort in rebuilt bundles
-    }
-  }
-  writeFileSync(join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-
-  const transcriptCopy = transcriptCopyFor(roomId, messageId);
-  if (existsSync(transcriptCopy)) {
-    try {
-      copyFileSync(transcriptCopy, join(staging, "transcript.jsonl"));
-    } catch {
-      // ignore
-    }
-  } else if (manifest.transcript && existsSync(manifest.transcript)) {
-    try {
-      copyFileSync(manifest.transcript, join(staging, "transcript.jsonl"));
-    } catch {
-      // ignore
-    }
-  }
-
-  const touched = manifest.terminals || [];
-  if (touched.length > 0) {
-    const termDir = join(staging, "terminals");
-    mkdirSync(termDir, { recursive: true });
-    const used = new Set<string>();
-    for (const term of touched) {
-      if (!existsSync(term.path)) continue;
-      let name = basename(term.path);
-      let n = 1;
-      while (used.has(name)) {
-        name = `${n}-${basename(term.path)}`;
-        n += 1;
-      }
-      used.add(name);
-      try {
-        copyFileSync(term.path, join(termDir, name));
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const zipPath = zipPathFor(roomId, messageId);
-  rmSync(zipPath, { force: true });
-  const res = spawnSync("zip", ["-r", "-q", zipPath, "."], { cwd: staging, encoding: "utf8" });
-  if (res.status !== 0 || !existsSync(zipPath)) {
-    return { zipPath: null, error: (res.stderr || res.stdout || "zip_failed").toString().slice(0, 500) };
-  }
-  return { zipPath };
 }
 
 function readManifest(roomId: string, messageId: string): ConsoleManifest | null {
@@ -579,6 +489,8 @@ export type ConsoleDownload = {
   path: string;
   downloadName: string;
   contentType: string;
+  /** true: serve inline as a browser text page; false: attachment download. */
+  inline: boolean;
 };
 
 export function resolveConsoleDownload(
@@ -589,65 +501,26 @@ export function resolveConsoleDownload(
   if (!isSafeConsoleId(roomId) || !isSafeConsoleId(messageId)) return null;
   const logPath = logPathFor(roomId, messageId);
   if (!existsSync(logPath)) return null;
-  if (format === "log") {
-    return {
-      path: logPath,
-      downloadName: `console-${messageId}.log`,
-      contentType: "text/plain; charset=utf-8",
-    };
-  }
-  let zipPath = zipPathFor(roomId, messageId);
-  if (!existsSync(zipPath)) {
-    const manifest =
-      readManifest(roomId, messageId) ||
-      ({
-        roomId,
-        messageId,
-        folder: "",
-        startedAt: 0,
-        reason: "rebuilt",
-        complete: false,
-        capturing: false,
-        finalClosed: false,
-        logFile: `${messageId}.log`,
-        bytes: statSync(logPath).size,
-        sources: {},
-        gaps: [{ start: 0, end: 0, kind: "bundle-rebuilt-at-download" }],
-        truncated: false,
-        terminals: [],
-        transcript: null,
-        coverage: buildCoverage({
-          finalBytes: (() => {
-            try {
-              return statSync(finalAnswerPathFor(roomId, messageId)).size;
-            } catch {
-              return 0;
-            }
-          })(),
-          replacements: 0,
-          sources: {},
-          terminalFiles: 0,
-          transcript: null,
-          reason: "rebuilt",
-        }),
-        updatedAt: Date.now(),
-      } satisfies ConsoleManifest);
-    const built = buildBundleOnDisk(roomId, messageId, manifest);
-    zipPath = built.zipPath || zipPath;
-  }
-  if (!existsSync(zipPath)) {
-    // Zip unavailable (e.g. no zip binary): still guarantee a download.
-    return {
-      path: logPath,
-      downloadName: `console-${messageId}.log`,
-      contentType: "text/plain; charset=utf-8",
-    };
-  }
-  return {
-    path: zipPath,
-    downloadName: `console-${messageId}.zip`,
-    contentType: "application/zip",
+  const logDownload: ConsoleDownload = {
+    path: logPath,
+    downloadName: `console-${messageId}.log`,
+    contentType: "text/plain; charset=utf-8",
+    inline: true,
   };
+  if (format === "log") return logDownload;
+  // Legacy zip (compat with URLs/artifacts from older builds): served only
+  // when a bundle built back then still exists on disk. New captures do not
+  // generate zips; missing bundles fall back to the inline log.
+  const zipPath = zipPathFor(roomId, messageId);
+  if (existsSync(zipPath)) {
+    return {
+      path: zipPath,
+      downloadName: `console-${messageId}.zip`,
+      contentType: "application/zip",
+      inline: false,
+    };
+  }
+  return logDownload;
 }
 
 export function removeConsole(roomId: string, messageId: string): void {
@@ -668,7 +541,7 @@ export function clearConsoles(roomId: string): void {
 
 /**
  * Boot recovery: logs whose turn never sealed (bridge crashed mid-turn) are
- * closed as interrupted, bundled, and pointed to from room history again.
+ * closed as interrupted and pointed to from room history again.
  */
 export async function recoverInterruptedConsoles(): Promise<number> {
   const roomsRoot = join(config.dataDir, "rooms");
@@ -732,7 +605,6 @@ export async function recoverInterruptedConsoles(): Promise<number> {
           }),
         updatedAt: Date.now(),
       };
-      buildBundleOnDisk(roomId, messageId, sealed);
       try {
         writeFileSync(manifestPathFor(roomId, messageId), `${JSON.stringify(sealed, null, 2)}\n`, "utf8");
       } catch {

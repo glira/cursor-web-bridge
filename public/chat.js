@@ -28,12 +28,13 @@ const activityBody = document.getElementById("agent-activity-body");
 const turnClock = document.getElementById("turn-clock");
 const consolePanel = document.getElementById("console-panel");
 const consoleBody = document.getElementById("console-body");
-const consoleAnswerWrap = document.getElementById("console-answer-wrap");
-const consoleAnswer = document.getElementById("console-answer");
+const consoleAnswerOpen = document.getElementById("console-answer-open");
+const consoleAnswerDialog = document.getElementById("console-answer-dialog");
+const consoleAnswerBody = document.getElementById("console-answer-body");
+const consoleAnswerClose = document.getElementById("console-answer-close");
 const consoleToggle = document.getElementById("console-toggle");
 const consoleBadge = document.getElementById("console-badge");
 const consoleDlLog = document.getElementById("console-download-log");
-const consoleDlZip = document.getElementById("console-download-zip");
 const decisionCard = document.getElementById("decision-card");
 const decisionTitle = document.getElementById("decision-title");
 const decisionPrompt = document.getElementById("decision-prompt");
@@ -406,8 +407,9 @@ function consoleDownloadHref(messageId, format) {
 }
 
 /**
- * Guaranteed per-bubble console download (.log + .zip). Shown for running
- * turns, finished turns with a capture, and errored turns alike.
+ * Guaranteed per-bubble console link (.log only, opened inline as text in a
+ * new tab — no forced download, no zip). Shown for running turns, finished
+ * turns with a capture, and errored turns alike.
  */
 function syncConsoleButtons(messageId) {
   if (!messageId || !bubbleById.has(messageId)) return;
@@ -417,20 +419,21 @@ function syncConsoleButtons(messageId) {
   if (!show) return;
   const box = ensureDownloadsContainer(messageId);
   if (!box) return;
-  for (const format of ["log", "zip"]) {
-    let a = box.querySelector(`a.console-dl[data-format="${format}"]`);
-    if (!a) {
-      a = document.createElement("a");
-      a.className = "artifact-dl console-dl";
-      a.dataset.format = format;
-      a.setAttribute("download", "");
-      const label = document.createElement("span");
-      label.textContent = t(format === "log" ? "console.downloadLog" : "console.downloadZip");
-      a.appendChild(label);
-      box.appendChild(a);
-    }
-    a.href = consoleDownloadHref(messageId, format);
+  let a = box.querySelector(`a.console-dl[data-format="log"]`);
+  if (!a) {
+    a = document.createElement("a");
+    a.className = "artifact-dl console-dl";
+    a.dataset.format = "log";
+    a.target = "_blank";
+    a.rel = "noopener";
+    const label = document.createElement("span");
+    label.textContent = t("console.downloadLog");
+    a.appendChild(label);
+    box.appendChild(a);
   }
+  a.href = consoleDownloadHref(messageId, "log");
+  // Drop legacy per-bubble zip links created by older builds.
+  box.querySelector(`a.console-dl[data-format="zip"]`)?.remove();
   let badge = box.querySelector(".console-capturing");
   if (logMeta?.capturing && !badge) {
     badge = document.createElement("span");
@@ -446,7 +449,6 @@ function syncConsolePanel(messageId, logMeta) {
   if (messageId) consoleMessageId = messageId;
   if (!consoleMessageId || !consolePanel) return;
   if (consoleDlLog) consoleDlLog.href = consoleDownloadHref(consoleMessageId, "log");
-  if (consoleDlZip) consoleDlZip.href = consoleDownloadHref(consoleMessageId, "zip");
   consoleCapturing = Boolean(logMeta?.capturing);
   if (consoleBadge) {
     consoleBadge.hidden = !consoleCapturing;
@@ -459,22 +461,22 @@ function appendConsoleChunk(data) {
   if (!messageId || !data.text || !consolePanel || !consoleBody) return;
   if (consoleMessageId !== messageId) {
     consoleBody.textContent = "";
-    if (consoleAnswer) consoleAnswer.textContent = "";
+    if (consoleAnswerBody) consoleAnswerBody.textContent = "";
     syncConsolePanel(messageId, { capturing: true });
   }
   consolePanel.hidden = false;
   if (data.kind === "assistant" || data.kind === "assistant-replace") {
-    // Canonical reply block, mirroring the chat bubble and final-answer.txt:
-    // assistant appends grow it; assistant-replace rewrites it wholesale so
-    // superseded partials never read as part of the final answer. The
-    // timeline body below keeps only a marker for the replacement event.
-    if (consoleAnswerWrap) consoleAnswerWrap.hidden = false;
-    if (consoleAnswer) {
-      consoleAnswer.textContent =
+    // Canonical reply text, mirroring the chat bubble and final-answer.txt.
+    // It lives only inside the reply dialog (opened on demand) so the panel
+    // stays compact: assistant appends grow it; assistant-replace rewrites
+    // it wholesale. The timeline body keeps only a marker for the event.
+    if (consoleAnswerOpen) consoleAnswerOpen.hidden = false;
+    if (consoleAnswerBody) {
+      consoleAnswerBody.textContent =
         data.kind === "assistant-replace"
           ? data.text
-          : consoleAnswer.textContent + data.text;
-      consoleAnswer.scrollTop = consoleAnswer.scrollHeight;
+          : consoleAnswerBody.textContent + data.text;
+      consoleAnswerBody.scrollTop = consoleAnswerBody.scrollHeight;
     }
     if (data.kind === "assistant-replace") {
       consoleBody.textContent += `\n[assistant-replace] ${new Date().toISOString()}\n`;
@@ -497,8 +499,9 @@ function resetConsolePanel() {
   consoleCapturing = false;
   if (consolePanel) consolePanel.hidden = true;
   if (consoleBody) consoleBody.textContent = "";
-  if (consoleAnswer) consoleAnswer.textContent = "";
-  if (consoleAnswerWrap) consoleAnswerWrap.hidden = true;
+  if (consoleAnswerBody) consoleAnswerBody.textContent = "";
+  if (consoleAnswerOpen) consoleAnswerOpen.hidden = true;
+  if (consoleAnswerDialog?.open) consoleAnswerDialog.close();
   if (consoleBadge) consoleBadge.hidden = true;
 }
 
@@ -507,6 +510,17 @@ consoleToggle?.addEventListener("click", () => {
   const opening = consoleBody.hidden;
   consoleBody.hidden = !opening;
   consolePanel?.classList.toggle("console-open", opening);
+});
+
+consoleAnswerOpen?.addEventListener("click", () => {
+  if (consoleAnswerDialog && !consoleAnswerDialog.open) consoleAnswerDialog.showModal();
+});
+consoleAnswerClose?.addEventListener("click", () => {
+  if (consoleAnswerDialog?.open) consoleAnswerDialog.close();
+});
+consoleAnswerDialog?.addEventListener("click", (ev) => {
+  // Click on the backdrop itself (outside the card) closes the dialog.
+  if (ev.target === consoleAnswerDialog) consoleAnswerDialog.close();
 });
 
 function appendSystem(text) {

@@ -57,15 +57,21 @@
         <div class="console-head">
           <button id="console-toggle" type="button" class="ghost" data-i18n="console.title">Console</button>
           <span id="console-badge" class="console-badge" hidden></span>
-          <a id="console-download-log" class="artifact-dl" href="#" download><span data-i18n="console.downloadLog">Full output (.log)</span></a>
-          <a id="console-download-zip" class="artifact-dl" href="#" download><span data-i18n="console.downloadZip">Full output (.zip)</span></a>
-        </div>
-        <div id="console-answer-wrap" class="console-answer-wrap" hidden>
-          <div class="console-answer-label" data-i18n="console.answerNow">Current reply</div>
-          <pre id="console-answer" class="console-answer"></pre>
+          <button id="console-answer-open" type="button" class="ghost" data-i18n="console.answerNow" hidden>Current reply</button>
+          <a id="console-download-log" class="artifact-dl" href="#" target="_blank" rel="noopener"><span data-i18n="console.downloadLog">Full output (.log)</span></a>
         </div>
         <pre id="console-body" class="console-body" hidden></pre>
       </div>
+
+      <dialog id="console-answer-dialog" class="modal console-answer-dialog">
+        <div class="modal-card console-answer-card">
+          <div class="console-answer-head">
+            <h2 data-i18n="console.answerNow">Current reply</h2>
+            <button id="console-answer-close" type="button" class="ghost" data-i18n="console.close">Close</button>
+          </div>
+          <pre id="console-answer-body" class="console-answer-body"></pre>
+        </div>
+      </dialog>
 
       <div id="agent-activity" class="agent-activity" hidden>
         <div class="agent-activity-head">
@@ -171,6 +177,6 @@
       </div>
     </dialog>
 
-    <script src="/chat.js?v=9" type="module"></script>
+    <script src="/chat.js?v=10" type="module"></script>
   </body>
 </html>

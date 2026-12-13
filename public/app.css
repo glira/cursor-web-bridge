@@ -407,32 +407,41 @@ button.danger {
   color: #f5c16c;
 }
 
-.console-answer-wrap {
-  margin-top: 6px;
+.console-answer-dialog {
+  width: min(880px, calc(100vw - 32px));
 }
 
-.console-answer-label {
-  font-size: 0.72rem;
-  font-weight: 600;
-  color: var(--muted, #8b98a9);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 4px;
+.modal-card.console-answer-card {
+  width: 100%;
+  padding: 18px 20px;
 }
 
-.console-answer {
+.console-answer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.console-answer-head h2 {
   margin: 0;
-  padding: 10px 12px;
+  font-size: 1rem;
+}
+
+.console-answer-body {
+  margin: 0;
+  padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: #0b0f16;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 0.8rem;
-  line-height: 1.45;
+  font-size: 0.85rem;
+  line-height: 1.5;
   color: #e6edf3;
-  max-height: 220px;
+  max-height: 65vh;
   overflow-y: auto;
 }
 

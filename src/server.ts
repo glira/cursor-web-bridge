@@ -1020,6 +1020,7 @@ app.post("/api/chat", requireAuth, async (c) => {
               const tail = await tailConsoleAfterTurn({
                 target: room.cdpTitle,
                 reopenWindow: () => ensureRoomWindow(room),
+                onWorking: () => touchRoomActivity(room.id),
                 handlers: {
                   onText: () => {},
                   onStatus: () => {},

@@ -959,6 +959,8 @@ export async function tailConsoleAfterTurn(opts: {
   target?: string;
   handlers: StreamHandlers;
   reopenWindow?: () => Promise<void>;
+  /** Called (throttled) while Cursor is still working after the release. */
+  onWorking?: () => void;
 }): Promise<{ tailComplete: boolean; reason: string }> {
   const needle = opts.target || config.cursorCdpTarget;
   const recorder = opts.handlers.consoleRecorder;
@@ -968,6 +970,7 @@ export async function tailConsoleAfterTurn(opts: {
   const deadline = Date.now() + config.consoleTailMaxMs;
   let active: Awaited<ReturnType<typeof connectToWorkbench>> | null = null;
   let idleSince: number | null = null;
+  let lastWorkingNotifyAt = 0;
   let gapStart: number | null = null;
   let connectedOnce = false;
   let lastTranscriptAt = 0;
@@ -1027,6 +1030,10 @@ export async function tailConsoleAfterTurn(opts: {
         }
       } else {
         idleSince = null;
+        if (Date.now() - lastWorkingNotifyAt >= 30_000) {
+          lastWorkingNotifyAt = Date.now();
+          opts.onWorking?.();
+        }
       }
       await sleep(Math.max(400, config.cdpPollMs));
     }
@@ -1043,6 +1050,35 @@ export async function tailConsoleAfterTurn(opts: {
 export async function cursorWindowOpen(needle: string): Promise<boolean> {
   const targets = await listTargets(config.cursorCdpUrl);
   return listWorkbenchPages(targets).some((target) => titleHasFolder(target.title, needle));
+}
+
+export type CursorWindowState = {
+  state: "busy" | "idle" | "unknown";
+  reason: string;
+};
+
+/**
+ * Read-only look at a Cursor window before the idle closer may shut it:
+ * is the agent, a shell command, a live status line, or a pending team
+ * decision still active inside Cursor itself? Any read failure is
+ * "unknown" so the caller errs on the side of keeping the window open.
+ */
+export async function inspectCursorWindow(needle: string): Promise<CursorWindowState> {
+  let active: Awaited<ReturnType<typeof connectToWorkbench>> | null = null;
+  try {
+    active = await connectToWorkbench(needle);
+    const snap = await snapshotChat(active.client);
+    if (snap.pendingDecision) return { state: "busy", reason: "decision" };
+    if (snap.agentRunning) return { state: "busy", reason: "agent-running" };
+    if (snap.shellRunning) return { state: "busy", reason: "shell-running" };
+    if (snap.liveWorking) return { state: "busy", reason: "live-working" };
+    return { state: "idle", reason: "idle" };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { state: "unknown", reason: `cdp:${message.slice(0, 80)}` };
+  } finally {
+    active?.client.disconnect();
+  }
 }
 
 export async function closeCursorWindow(needle: string): Promise<void> {

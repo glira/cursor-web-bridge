@@ -1,9 +1,16 @@
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, symlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { config } from "./config.js";
-import { closeCursorWindow, cursorWindowOpen, openCursorFolder } from "./cdp/bridge.js";
-import { getPendingDecision, isRoomBusy, roomHasActiveViewers, roomLastActivityAt } from "./room.js";
+import { closeCursorWindow, cursorWindowOpen, inspectCursorWindow, openCursorFolder } from "./cdp/bridge.js";
+import { slugForFolder } from "./console-recorder.js";
+import {
+  getPendingDecision,
+  isRoomBusy,
+  roomHasActiveViewers,
+  roomLastActivityAt,
+  touchRoomActivity,
+} from "./room.js";
 import {
   GENERAL_ROOM_ID,
   getRoom,
@@ -285,6 +292,41 @@ export async function ensureRoomWindow(room: RoomRecord): Promise<void> {
   console.warn(`[workspace] window id=${room.id} did not appear`);
 }
 
+async function recentMtimeIn(dir: string, cutoff: number, depth: number): Promise<boolean> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (depth > 0 && (await recentMtimeIn(full, cutoff, depth - 1))) return true;
+      continue;
+    }
+    try {
+      const info = await stat(full);
+      if (info.mtimeMs > cutoff) return true;
+    } catch {
+      // ignore vanished files
+    }
+  }
+  return false;
+}
+
+/**
+ * Cheap disk signal that the Cursor window is doing work on its own (agent
+ * started directly in the IDE, or a released turn still running): any
+ * terminal transcript or agent transcript for this folder changed recently.
+ */
+export async function recentCursorFileActivity(folder: string, limitMs: number): Promise<boolean> {
+  const base = join(config.cursorProjectsDir, slugForFolder(folder));
+  const cutoff = Date.now() - Math.max(0, limitMs);
+  if (await recentMtimeIn(join(base, "terminals"), cutoff, 0)) return true;
+  return recentMtimeIn(join(base, "agent-transcripts"), cutoff, 2);
+}
+
 async function closeIdleWindows(): Promise<void> {
   const limitMs = config.roomIdleCloseMin * 60_000;
   if (!Number.isFinite(limitMs) || limitMs <= 0) return;
@@ -297,7 +339,21 @@ async function closeIdleWindows(): Promise<void> {
     if (roomHasActiveViewers(room.id)) continue;
     if (now - roomLastActivityAt(room.id) < limitMs) continue;
     if (!(await cursorWindowOpen(room.cdpTitle))) continue;
-    console.log(`[workspace] closing idle window id=${room.id}`);
+    // Work that bypassed the bridge (direct IDE use, released turn still
+    // running) does not move roomLastActivityAt; check the window itself.
+    if (await recentCursorFileActivity(room.folder, limitMs)) {
+      touchRoomActivity(room.id);
+      console.log(`[workspace] skip idle close id=${room.id} reason=files`);
+      continue;
+    }
+    const inspected = await inspectCursorWindow(room.cdpTitle);
+    if (inspected.state !== "idle") {
+      touchRoomActivity(room.id);
+      const reason = inspected.state === "busy" ? inspected.reason : "cdp-unknown";
+      console.log(`[workspace] skip idle close id=${room.id} reason=${reason}`);
+      continue;
+    }
+    console.log(`[workspace] closing idle window id=${room.id} reason=idle-verified`);
     try {
       await closeCursorWindow(room.cdpTitle);
     } catch (err) {

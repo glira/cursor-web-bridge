@@ -23,6 +23,8 @@ const dictionaries = {
     "console.capturing": "capturing…",
     "console.answerNow": "Current reply",
     "console.close": "Close",
+    "console.copy": "Copy",
+    "console.copied": "Copied!",
     "chat.composerPlaceholder":
       "Write a message… (Shift+Enter for a new line). Typing is mirrored live in the room.",
     "chat.attach": "Attach",
@@ -133,6 +135,8 @@ const dictionaries = {
     "console.capturing": "capturando…",
     "console.answerNow": "Resposta atual",
     "console.close": "Fechar",
+    "console.copy": "Copiar",
+    "console.copied": "Copiado!",
     "chat.composerPlaceholder":
       "Escreva sua mensagem… (Shift+Enter para nova linha). Digitação espelhada ao vivo na sala.",
     "chat.attach": "Anexar",

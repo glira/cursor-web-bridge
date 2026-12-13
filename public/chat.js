@@ -32,6 +32,7 @@ const consoleAnswerOpen = document.getElementById("console-answer-open");
 const consoleAnswerDialog = document.getElementById("console-answer-dialog");
 const consoleAnswerBody = document.getElementById("console-answer-body");
 const consoleAnswerClose = document.getElementById("console-answer-close");
+const consoleAnswerCopy = document.getElementById("console-answer-copy");
 const consoleToggle = document.getElementById("console-toggle");
 const consoleBadge = document.getElementById("console-badge");
 const consoleDlLog = document.getElementById("console-download-log");
@@ -517,6 +518,39 @@ consoleAnswerOpen?.addEventListener("click", () => {
 });
 consoleAnswerClose?.addEventListener("click", () => {
   if (consoleAnswerDialog?.open) consoleAnswerDialog.close();
+});
+
+/** @type {ReturnType<typeof setTimeout> | null} */
+let consoleCopyResetTimer = null;
+consoleAnswerCopy?.addEventListener("click", async () => {
+  const text = consoleAnswerBody?.textContent || "";
+  if (!text) return;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {
+    // Fallback for contexts without the async clipboard API.
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+  }
+  if (!ok) return;
+  consoleAnswerCopy.textContent = t("console.copied");
+  if (consoleCopyResetTimer) clearTimeout(consoleCopyResetTimer);
+  consoleCopyResetTimer = setTimeout(() => {
+    consoleAnswerCopy.textContent = t("console.copy");
+    consoleCopyResetTimer = null;
+  }, 1500);
 });
 consoleAnswerDialog?.addEventListener("click", (ev) => {
   // Click on the backdrop itself (outside the card) closes the dialog.

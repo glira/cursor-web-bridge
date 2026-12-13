@@ -71,6 +71,18 @@ export const config = {
   roomIdleCloseMin: Number(process.env.ROOM_IDLE_CLOSE_MIN || 0),
   // Refuse a new turn when the data disk has less than this many MB free.
   diskMinFreeMb: Number(process.env.DISK_MIN_FREE_MB || 500),
+  // Per-turn console log cap. Past this, the recorder marks truncation and
+  // stops appending instead of growing without bound (default 50 MB).
+  consoleMaxMb: Number(process.env.CONSOLE_MAX_MB || 50),
+  // After a turn ends early (shell-background/released/timeout/stall), keep
+  // capturing in the background until Cursor is idle this long (default 30s).
+  consoleTailIdleMs: Number(process.env.CONSOLE_TAIL_IDLE_MS || 30_000),
+  // Hard cap for that background tail (default 45 min).
+  consoleTailMaxMs: Number(process.env.CONSOLE_TAIL_MAX_MS || 2_700_000),
+  // ~/.cursor/projects holds per-workspace terminals/ and agent-transcripts/.
+  cursorProjectsDir:
+    process.env.CURSOR_PROJECTS_DIR?.trim() ||
+    resolve(process.env.HOME || "/home/bridge", ".cursor", "projects"),
   // Hide the fixed Geral tab. Extra tabs stay. The Cursor window for CURSOR_CWD can stay open.
   geralDisabled: process.env.GERAL_DISABLED === "1",
   // Commit and push the active tab. Off unless both are set.

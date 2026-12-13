@@ -5,6 +5,19 @@ import { config } from "./config.js";
 export const HISTORY_PAGE = 40;
 export const HISTORY_PAGE_MAX = 80;
 
+/** Pointer to the per-turn full console capture (see console-recorder.ts). */
+export type ConsoleLogMeta = {
+  /** Log file name inside data/rooms/<roomId>/console/. */
+  file: string;
+  bytes: number;
+  /** True when capture covered the whole turn (incl. background tail). */
+  complete: boolean;
+  /** Why capture stopped: stable+grace, released, shell-background, timeout… */
+  reason: string;
+  /** True while the post-turn background tail is still capturing. */
+  capturing: boolean;
+};
+
 export type HistoryMessage = {
   id: string;
   role: "user" | "assistant" | "system";
@@ -17,6 +30,7 @@ export type HistoryMessage = {
   startedBy?: string;
   status?: string;
   artifactPaths?: string[];
+  consoleLog?: ConsoleLogMeta;
 };
 
 export type HistoryPage = {
@@ -168,6 +182,24 @@ export async function clearHistory(roomId: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, "", "utf8");
   caches.set(roomId, []);
+}
+
+/** Patch the consoleLog pointer of one stored message (post-turn tail end). */
+export async function updateHistoryConsoleLog(
+  roomId: string,
+  id: string,
+  meta: ConsoleLogMeta,
+): Promise<boolean> {
+  const messages = await loadAllHistory(roomId);
+  const found = messages.find((m) => m.id === id);
+  if (!found) return false;
+  found.consoleLog = meta;
+  const path = historyFile(roomId);
+  await mkdir(dirname(path), { recursive: true });
+  const body = messages.map((m) => `${JSON.stringify(m)}\n`).join("");
+  await writeFile(path, body, "utf8");
+  caches.set(roomId, messages);
+  return true;
 }
 
 /** Remove one Bridge message. Does not touch the Cursor IDE chat. */

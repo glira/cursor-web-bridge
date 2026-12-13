@@ -1,5 +1,9 @@
 import { config } from "../config.js";
-import type { PendingDecision, StreamHandlers } from "../types.js";
+import type {
+  ConsoleRecorderLike,
+  PendingDecision,
+  StreamHandlers,
+} from "../types.js";
 import { CdpClient, CdpClosedError, CdpTimeoutError } from "./client.js";
 import { DECISION_HELPERS_JS, type ClickDecisionResult } from "./decision-dom.js";
 
@@ -292,6 +296,134 @@ async function snapshotChat(client: CdpClient): Promise<ChatSnapshot> {
   );
 }
 
+export type TurnBlock = { key: string; kind: string; text: string };
+
+type DomDiffer = { feed: (blocks: TurnBlock[]) => void };
+
+/**
+ * Diffs turn DOM blocks by key (kind + first line + occurrence) and emits
+ * only new/changed text. Assistant bubbles are skipped here because their
+ * text already streams through onText; tool/shell/thinking cards are what
+ * the plain chat snapshot used to drop.
+ */
+export function createDomDiffer(emit: (kind: string, text: string) => void): DomDiffer {
+  const prev = new Map<string, string>();
+  return {
+    feed(blocks: TurnBlock[]): void {
+      for (const block of blocks) {
+        if (block.kind === "assistant") continue;
+        const before = prev.get(block.key);
+        if (before === undefined) {
+          emit(`dom:${block.kind}`, block.text);
+        } else if (block.text !== before) {
+          if (block.text.startsWith(before)) {
+            const delta = block.text.slice(before.length);
+            if (delta) emit(`dom:${block.kind}`, delta);
+          } else {
+            emit(`dom:${block.kind}-update`, block.text);
+          }
+        }
+        prev.set(block.key, block.text);
+      }
+    },
+  };
+}
+
+/** Forward a console chunk to the recorder (via server handler) or straight to it. */
+function emitConsole(
+  handlers: StreamHandlers,
+  recorder: ConsoleRecorderLike | undefined,
+  kind: string,
+  text: string,
+): void {
+  if (!text) return;
+  if (handlers.onConsoleChunk) {
+    handlers.onConsoleChunk({ kind, text });
+  } else {
+    recorder?.append(kind, text);
+  }
+}
+
+function emitConsoleGap(
+  handlers: StreamHandlers,
+  recorder: ConsoleRecorderLike | undefined,
+  start: number,
+  end: number,
+  kind: string,
+): void {
+  if (handlers.onConsoleGap) {
+    handlers.onConsoleGap(start, end, kind);
+  } else {
+    recorder?.noteGap?.(start, end, kind);
+  }
+}
+
+function pollTerminalsInto(
+  handlers: StreamHandlers,
+  recorder: ConsoleRecorderLike | undefined,
+): void {
+  if (!recorder?.pollTerminals) return;
+  for (const chunk of recorder.pollTerminals()) {
+    emitConsole(handlers, recorder, chunk.kind, chunk.text);
+  }
+}
+
+/**
+ * Full blocks of the current turn (everything after the last human message):
+ * assistant text, tool/shell cards (with visible output), thinking, diffs.
+ * Collapsed tool outputs are expanded first so innerText carries the output.
+ */
+export async function snapshotTurnDom(client: CdpClient): Promise<TurnBlock[]> {
+  const blocks = await client.evaluate<TurnBlock[]>(
+    `(() => {
+    const humans = [...document.querySelectorAll('[data-message-role="human"]')];
+    const lastHuman = humans.length ? humans[humans.length - 1] : null;
+
+    const toolContainers = [...document.querySelectorAll('[class*="tool-call"], [class*="ui-shell-tool-call"]')];
+    for (const container of toolContainers) {
+      const toggles = container.querySelectorAll('[aria-expanded="false"]');
+      for (const toggle of toggles) { try { toggle.click(); } catch (e) {} }
+    }
+
+    function kindOf(el) {
+      const cls = typeof el.className === 'string' ? el.className : ((el.className && el.className.baseVal) || '');
+      const dataKind = el.getAttribute('data-message-kind') || '';
+      if (el.getAttribute('data-message-role') === 'ai') return 'assistant';
+      if (dataKind === 'thinking' || cls.includes('thinking')) return 'thinking';
+      if (cls.includes('ui-shell-tool-call')) return 'shell';
+      if (cls.includes('tool-call')) return 'tool';
+      return 'block';
+    }
+
+    const selector = '[data-message-role="ai"], [data-message-kind="thinking"], [class*="ui-shell-tool-call"], [class*="tool-call"]';
+    const all = [...document.querySelectorAll(selector)];
+    const kept = all.filter((el) => {
+      if (lastHuman) {
+        if (el === lastHuman || lastHuman.contains(el)) return false;
+        const pos = el.compareDocumentPosition(lastHuman);
+        if (!(pos & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+      }
+      return !all.some((other) => other !== el && other.contains(el));
+    });
+
+    const seenFirst = new Map();
+    const blocks = [];
+    for (const el of kept) {
+      const text = (el.innerText || '').trim();
+      if (!text) continue;
+      const kind = kindOf(el);
+      const first = text.split('\\n')[0].slice(0, 100);
+      const sig = kind + '|' + first;
+      const occ = seenFirst.get(sig) || 0;
+      seenFirst.set(sig, occ + 1);
+      blocks.push({ key: sig + '#' + occ, kind, text: text.slice(0, 100000) });
+    }
+    return blocks;
+  })()`,
+  );
+  return Array.isArray(blocks) ? blocks : [];
+}
+
 function emitActivity(
   handlers: StreamHandlers,
   snap: ChatSnapshot,
@@ -529,7 +661,7 @@ export async function runCdpChatTurn(opts: {
   target?: string;
   handlers: StreamHandlers;
   reopenWindow?: () => Promise<void>;
-}): Promise<{ agentId: string; runId: string; status: string }> {
+}): Promise<{ agentId: string; runId: string; status: string; endReason: string }> {
   const prompt = opts.text.trim();
   if (!prompt) throw new Error("Send text for CDP mode (CDP attachments are not supported yet).");
 
@@ -586,12 +718,19 @@ export async function runCdpChatTurn(opts: {
     let deadline = Math.min(turnStart + config.cdpTimeoutMs, hardCap);
     const baselineAssistants = before.assistantTexts.length;
     let endReason = "timeout";
+    const recorder = opts.handlers.consoleRecorder;
+    const domDiffer = createDomDiffer((kind, text) =>
+      emitConsole(opts.handlers, recorder, kind, text),
+    );
 
     while (Date.now() < deadline) {
       let snap: ChatSnapshot;
       try {
         await flushClickWaiter(active.client, needle);
         snap = await snapshotChat(active.client);
+        if (stalledSince !== null) {
+          emitConsoleGap(opts.handlers, recorder, stalledSince, Date.now(), "cdp-stall");
+        }
         stalledSince = null;
         stallCount = 0;
       } catch (err) {
@@ -648,6 +787,17 @@ export async function runCdpChatTurn(opts: {
         lastChangeAt = Date.now();
       }
       emitActivity(opts.handlers, snap, activityPrev);
+
+      // Full console capture: terminal files + expanded tool/shell DOM cards.
+      pollTerminalsInto(opts.handlers, recorder);
+      try {
+        domDiffer.feed(await snapshotTurnDom(active.client));
+      } catch (err) {
+        console.warn(
+          "[cdp] turn DOM snapshot failed",
+          err instanceof Error ? err.message : err,
+        );
+      }
 
       const assistants = snap.assistantTexts;
       const candidate =
@@ -777,10 +927,20 @@ export async function runCdpChatTurn(opts: {
       opts.handlers.onActivity?.([]);
     }
 
+    // Last chance inside the turn: terminals + transcript for the bundle.
+    pollTerminalsInto(opts.handlers, recorder);
+    try {
+      domDiffer.feed(await snapshotTurnDom(active.client));
+    } catch {
+      // best-effort final capture
+    }
+    recorder?.captureTranscript?.();
+
     return {
       agentId: `cdp:${active.target.id}`,
       runId: `cdp-${Date.now()}`,
       status,
+      endReason,
     };
   } finally {
     if (slot.waiter) {
@@ -790,6 +950,97 @@ export async function runCdpChatTurn(opts: {
     slot.active = false;
     slot.releaseRequested = false;
     active.client.disconnect();
+  }
+}
+
+/**
+ * Post-turn background tail: the room console was released (shell still
+ * running, manual release, timeout, stall) but Cursor may keep producing
+ * output. Keep reading (own read-only CDP connection, no turn slot) until
+ * Cursor is idle for consoleTailIdleMs or the tail cap hits.
+ */
+export async function tailConsoleAfterTurn(opts: {
+  target?: string;
+  handlers: StreamHandlers;
+  reopenWindow?: () => Promise<void>;
+}): Promise<{ tailComplete: boolean; reason: string }> {
+  const needle = opts.target || config.cursorCdpTarget;
+  const recorder = opts.handlers.consoleRecorder;
+  const domDiffer = createDomDiffer((kind, text) =>
+    emitConsole(opts.handlers, recorder, kind, text),
+  );
+  const deadline = Date.now() + config.consoleTailMaxMs;
+  let active: Awaited<ReturnType<typeof connectToWorkbench>> | null = null;
+  let idleSince: number | null = null;
+  let gapStart: number | null = null;
+  let connectedOnce = false;
+  let lastTranscriptAt = 0;
+  let lastReopenAt = 0;
+
+  try {
+    while (Date.now() < deadline) {
+      if (!active) {
+        try {
+          active = await connectToWorkbench(needle);
+          connectedOnce = true;
+        } catch {
+          if (opts.reopenWindow && Date.now() - lastReopenAt > 5_000) {
+            lastReopenAt = Date.now();
+            try {
+              await opts.reopenWindow();
+            } catch {
+              // ignore; keep retrying until the deadline
+            }
+          }
+          await sleep(1_000);
+          continue;
+        }
+      }
+
+      let snap: ChatSnapshot;
+      try {
+        snap = await snapshotChat(active.client);
+        if (gapStart !== null) {
+          emitConsoleGap(opts.handlers, recorder, gapStart, Date.now(), "cdp-tail-stall");
+          gapStart = null;
+        }
+      } catch {
+        if (gapStart === null) gapStart = Date.now();
+        active.client.disconnect();
+        active = null;
+        await sleep(config.cdpPollMs);
+        continue;
+      }
+
+      pollTerminalsInto(opts.handlers, recorder);
+      try {
+        domDiffer.feed(await snapshotTurnDom(active.client));
+      } catch {
+        // best-effort; terminal tail + transcript still cover the output
+      }
+      if (Date.now() - lastTranscriptAt > 15_000) {
+        lastTranscriptAt = Date.now();
+        recorder?.captureTranscript?.();
+      }
+
+      const stillWorking = snap.agentRunning || snap.shellRunning || snap.liveWorking;
+      if (!stillWorking) {
+        if (idleSince === null) idleSince = Date.now();
+        if (Date.now() - idleSince >= config.consoleTailIdleMs) {
+          return { tailComplete: connectedOnce, reason: "idle" };
+        }
+      } else {
+        idleSince = null;
+      }
+      await sleep(Math.max(400, config.cdpPollMs));
+    }
+    return {
+      tailComplete: false,
+      reason: connectedOnce ? "tail-max" : "no-window",
+    };
+  } finally {
+    active?.client.disconnect();
+    recorder?.captureTranscript?.();
   }
 }
 

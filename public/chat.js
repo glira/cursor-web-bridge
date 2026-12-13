@@ -1,5 +1,5 @@
 import { createRoomRtc } from "./rtc.js";
-import { t, applyI18n } from "./i18n.js?v=8";
+import { t, applyI18n } from "./i18n.js?v=9";
 
 applyI18n();
 
@@ -26,6 +26,12 @@ const typingLabel = document.getElementById("typing-label");
 const activityPanel = document.getElementById("agent-activity");
 const activityBody = document.getElementById("agent-activity-body");
 const turnClock = document.getElementById("turn-clock");
+const consolePanel = document.getElementById("console-panel");
+const consoleBody = document.getElementById("console-body");
+const consoleToggle = document.getElementById("console-toggle");
+const consoleBadge = document.getElementById("console-badge");
+const consoleDlLog = document.getElementById("console-download-log");
+const consoleDlZip = document.getElementById("console-download-zip");
 const decisionCard = document.getElementById("decision-card");
 const decisionTitle = document.getElementById("decision-title");
 const decisionPrompt = document.getElementById("decision-prompt");
@@ -387,6 +393,101 @@ function addDownloadButton(messageId, path, kind = "file") {
   scrollToBottomIfPinned();
 }
 
+/** @type {string | null} */
+let consoleMessageId = null;
+let consoleCapturing = false;
+
+function consoleDownloadHref(messageId, format) {
+  return `/api/console/download?messageId=${encodeURIComponent(messageId)}&format=${format}&${roomQuery()}`;
+}
+
+/**
+ * Guaranteed per-bubble console download (.log + .zip). Shown for running
+ * turns, finished turns with a capture, and errored turns alike.
+ */
+function syncConsoleButtons(messageId) {
+  if (!messageId || !bubbleById.has(messageId)) return;
+  const meta = messageMeta.get(messageId);
+  const logMeta = meta?.consoleLog;
+  const show = Boolean(logMeta || meta?.running || meta?.status === "error");
+  if (!show) return;
+  const box = ensureDownloadsContainer(messageId);
+  if (!box) return;
+  for (const format of ["log", "zip"]) {
+    let a = box.querySelector(`a.console-dl[data-format="${format}"]`);
+    if (!a) {
+      a = document.createElement("a");
+      a.className = "artifact-dl console-dl";
+      a.dataset.format = format;
+      a.setAttribute("download", "");
+      const label = document.createElement("span");
+      label.textContent = t(format === "log" ? "console.downloadLog" : "console.downloadZip");
+      a.appendChild(label);
+      box.appendChild(a);
+    }
+    a.href = consoleDownloadHref(messageId, format);
+  }
+  let badge = box.querySelector(".console-capturing");
+  if (logMeta?.capturing && !badge) {
+    badge = document.createElement("span");
+    badge.className = "console-capturing";
+    badge.textContent = t("console.capturing");
+    box.appendChild(badge);
+  } else if (badge && !logMeta?.capturing) {
+    badge.remove();
+  }
+}
+
+function syncConsolePanel(messageId, logMeta) {
+  if (messageId) consoleMessageId = messageId;
+  if (!consoleMessageId || !consolePanel) return;
+  if (consoleDlLog) consoleDlLog.href = consoleDownloadHref(consoleMessageId, "log");
+  if (consoleDlZip) consoleDlZip.href = consoleDownloadHref(consoleMessageId, "zip");
+  consoleCapturing = Boolean(logMeta?.capturing);
+  if (consoleBadge) {
+    consoleBadge.hidden = !consoleCapturing;
+    if (consoleCapturing) consoleBadge.textContent = t("console.capturing");
+  }
+}
+
+function appendConsoleChunk(data) {
+  const messageId = data?.messageId;
+  if (!messageId || !data.text || !consolePanel || !consoleBody) return;
+  if (consoleMessageId !== messageId) {
+    consoleBody.textContent = "";
+    syncConsolePanel(messageId, { capturing: true });
+  }
+  consolePanel.hidden = false;
+  const atBottom =
+    consoleBody.scrollHeight - consoleBody.scrollTop - consoleBody.clientHeight < 40;
+  consoleBody.textContent +=
+    data.kind === "assistant"
+      ? data.text
+      : data.text.endsWith("\n")
+        ? data.text
+        : `${data.text}\n`;
+  if (consoleBody.textContent.length > 300_000) {
+    consoleBody.textContent = consoleBody.textContent.slice(-200_000);
+  }
+  if (atBottom) consoleBody.scrollTop = consoleBody.scrollHeight;
+  syncConsoleButtons(messageId);
+}
+
+function resetConsolePanel() {
+  consoleMessageId = null;
+  consoleCapturing = false;
+  if (consolePanel) consolePanel.hidden = true;
+  if (consoleBody) consoleBody.textContent = "";
+  if (consoleBadge) consoleBadge.hidden = true;
+}
+
+consoleToggle?.addEventListener("click", () => {
+  if (!consoleBody) return;
+  const opening = consoleBody.hidden;
+  consoleBody.hidden = !opening;
+  consolePanel?.classList.toggle("console-open", opening);
+});
+
 function appendSystem(text) {
   const el = document.createElement("div");
   el.className = "bubble system";
@@ -403,7 +504,15 @@ function ensureBubble(message, opts = {}) {
       const body = el.querySelector(".bubble-body");
       if (body && message.replaceText) body.textContent = message.text;
     }
+    if (message.consoleLog) {
+      const meta = messageMeta.get(message.id);
+      if (meta) {
+        meta.consoleLog = message.consoleLog;
+        messageMeta.set(message.id, meta);
+      }
+    }
     syncDeleteControl(message.id);
+    if (message.role === "assistant") syncConsoleButtons(message.id);
     return el;
   }
 
@@ -472,12 +581,14 @@ function ensureBubble(message, opts = {}) {
     status: message.status,
     running: Boolean(message.running),
     text: message.text || "",
+    consoleLog: message.consoleLog,
   });
   updateBubbleMeta(message.id);
 
   if (Array.isArray(message.artifactPaths)) {
     for (const p of message.artifactPaths) addDownloadButton(message.id, p);
   }
+  if (message.role === "assistant") syncConsoleButtons(message.id);
 
   if (!opts.skipScroll) scrollToBottomIfPinned();
   return el;
@@ -747,6 +858,7 @@ function applySnapshot(snapshot) {
   bubbleById.clear();
   messageMeta.clear();
   downloadsByMessage.clear();
+  resetConsolePanel();
   if (historyLoader) messagesEl.appendChild(historyLoader);
 
   const page = snapshot.messages || [];
@@ -917,12 +1029,15 @@ function connectEvents() {
           status: data.message.status || data.result?.status,
           running: false,
           text: data.message.text || "",
+          consoleLog: data.message.consoleLog,
         });
         updateBubbleMeta(data.message.id);
         ensureBubble(data.message);
         if (Array.isArray(data.message.artifactPaths)) {
           for (const p of data.message.artifactPaths) addDownloadButton(data.message.id, p);
         }
+        syncConsoleButtons(data.message.id);
+        syncConsolePanel(data.message.id, data.message.consoleLog);
       }
       if (!currentDecision) {
         setBusy(false, null, "assistant_done");
@@ -948,6 +1063,29 @@ function connectEvents() {
       const data = JSON.parse(ev.data);
       renderActivity(data.lines || [], data.elapsedMs);
       if (data.startedAt) startTurnClock(data.startedAt);
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener("console_chunk", (ev) => {
+    try {
+      appendConsoleChunk(JSON.parse(ev.data));
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener("console_updated", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      const meta = messageMeta.get(data.messageId);
+      if (meta) {
+        meta.consoleLog = data.consoleLog;
+        messageMeta.set(data.messageId, meta);
+      }
+      syncConsoleButtons(data.messageId);
+      syncConsolePanel(data.messageId, data.consoleLog);
     } catch {
       /* ignore */
     }
@@ -1027,6 +1165,9 @@ function connectEvents() {
           messageMeta.set(data.messageId, meta);
           updateBubbleMeta(data.messageId);
         }
+        // Even on error/timeout the capture on disk stays downloadable.
+        syncConsoleButtons(data.messageId);
+        syncConsolePanel(data.messageId, messageMeta.get(data.messageId)?.consoleLog);
       }
       if (!currentDecision) {
         setBusy(false, null, "room_error");

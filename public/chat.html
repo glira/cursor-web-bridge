@@ -53,6 +53,16 @@
         <p id="live-roster" class="muted live-roster"></p>
       </aside>
 
+      <div id="console-panel" class="console-panel" hidden>
+        <div class="console-head">
+          <button id="console-toggle" type="button" class="ghost" data-i18n="console.title">Console</button>
+          <span id="console-badge" class="console-badge" hidden></span>
+          <a id="console-download-log" class="artifact-dl" href="#" download><span data-i18n="console.downloadLog">Full output (.log)</span></a>
+          <a id="console-download-zip" class="artifact-dl" href="#" download><span data-i18n="console.downloadZip">Full output (.zip)</span></a>
+        </div>
+        <pre id="console-body" class="console-body" hidden></pre>
+      </div>
+
       <div id="agent-activity" class="agent-activity" hidden>
         <div class="agent-activity-head">
           <span data-i18n="chat.agentActivity">Agent activity</span>
@@ -157,6 +167,6 @@
       </div>
     </dialog>
 
-    <script src="/chat.js?v=8" type="module"></script>
+    <script src="/chat.js?v=9" type="module"></script>
   </body>
 </html>

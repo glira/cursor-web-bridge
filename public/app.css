@@ -382,6 +382,54 @@ button.danger {
   overflow-y: auto;
 }
 
+.console-panel {
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 10px 16px 0;
+}
+
+.console-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.console-head button {
+  padding: 5px 10px;
+  font-size: 0.78rem;
+}
+
+.console-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #f5c16c;
+}
+
+.console-body {
+  margin: 6px 0 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0b0f16;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: #b7e4c7;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.console-capturing {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #f5c16c;
+  align-self: center;
+}
+
 .decision-card {
   max-width: 880px;
   width: 100%;

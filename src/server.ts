@@ -19,7 +19,14 @@ import {
   validateDisplayName,
 } from "./auth.js";
 import { runChatTurn, type ChatAttachmentMeta, type ChatImage } from "./agent.js";
-import { checkCdpHealth, clickDecision, cursorWindowOpen, requestTurnRelease } from "./cdp/bridge.js";
+import { checkCdpHealth, clickDecision, cursorWindowOpen, requestTurnRelease, tailConsoleAfterTurn } from "./cdp/bridge.js";
+import {
+  clearConsoles,
+  recoverInterruptedConsoles,
+  removeConsole,
+  resolveConsoleDownload,
+  startRecorder,
+} from "./console-recorder.js";
 import { storeUploadedFile } from "./uploads.js";
 import {
   createFileReadStream,
@@ -39,6 +46,7 @@ import {
   deleteHistoryMessage,
   HISTORY_PAGE,
   loadHistoryPage,
+  updateHistoryConsoleLog,
 } from "./history.js";
 import {
   broadcast,
@@ -462,6 +470,7 @@ app.post("/api/history/clear", requireAuth, async (c) => {
   try {
     await clearHistory(room.id);
     await clearArtifacts(room.id);
+    clearConsoles(room.id);
   } catch (err) {
     return c.json(
       { error: err instanceof Error ? err.message : tApi(localeFromContext(c), "history_clear_failed") },
@@ -497,6 +506,7 @@ app.post("/api/history/delete", requireAuth, async (c) => {
   try {
     const result = await deleteHistoryMessage(room.id, id);
     if (!result.ok) return apiError(c, "history_message_missing", 404);
+    removeConsole(room.id, id);
   } catch (err) {
     return c.json(
       {
@@ -575,6 +585,36 @@ app.get("/api/artifacts/download", requireAuth, async (c) => {
       headers: {
         "Content-Type": "application/octet-stream",
         "Content-Disposition": `attachment; filename="${downloadName.replace(/"/g, "")}"`,
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : tApi(localeFromContext(c), "download_failed") },
+      400,
+    );
+  }
+});
+
+app.get("/api/console/download", requireAuth, async (c) => {
+  const messageId = (c.req.query("messageId") || "").trim();
+  const format = (c.req.query("format") || "log").trim().toLowerCase() === "zip" ? "zip" : "log";
+  if (!messageId) return apiError(c, "download_failed", 404);
+  const room = await readyRoom(c, c.req.query("room") || GENERAL_ROOM_ID);
+  if (isResponse(room)) return room;
+
+  // Room-scoped by construction: the capture lives under this room's console
+  // dir, so a messageId from another room resolves to nothing here (404).
+  const resolved = resolveConsoleDownload(room.id, messageId, format);
+  if (!resolved) return apiError(c, "download_failed", 404);
+
+  try {
+    const nodeStream = createFileReadStream(resolved.path);
+    const webStream = Readable.toWeb(nodeStream);
+    return new Response(webStream as unknown as ReadableStream, {
+      headers: {
+        "Content-Type": resolved.contentType,
+        "Content-Disposition": `attachment; filename="${resolved.downloadName.replace(/"/g, "")}"`,
         "Cache-Control": "no-store",
       },
     });
@@ -726,6 +766,43 @@ app.post("/api/chat", requireAuth, async (c) => {
     let assistantText = "";
     const seenPaths = new Set<string>();
 
+    // Full console capture for this turn (log on disk first, SSE second).
+    let recorder: Awaited<ReturnType<typeof startRecorder>> | null = null;
+    let endReasonForLog = "error";
+    let needsConsoleTail = false;
+    let consoleFinalDone = false;
+    let lastActivityKey = "";
+    let consoleBuffer: Array<{ kind: string; text: string }> = [];
+    let consoleFlushTimer: NodeJS.Timeout | null = null;
+    const flushConsoleBuffer = () => {
+      consoleFlushTimer = null;
+      if (consoleBuffer.length === 0) return;
+      const chunks = consoleBuffer;
+      consoleBuffer = [];
+      for (const chunk of chunks) {
+        broadcast(room.id, {
+          type: "console_chunk",
+          data: {
+            messageId: assistantMessageId,
+            kind: chunk.kind,
+            text: chunk.text.slice(0, 8000),
+            at: Date.now(),
+          },
+          at: Date.now(),
+        });
+      }
+    };
+    const broadcastConsoleChunk = (kind: string, text: string) => {
+      if (!text) return;
+      consoleBuffer.push({ kind, text });
+      if (!consoleFlushTimer) consoleFlushTimer = setTimeout(flushConsoleBuffer, 400);
+    };
+    const recordConsole = (kind: string, text: string) => {
+      if (!text) return;
+      recorder?.append(kind, text);
+      broadcastConsoleChunk(kind, text);
+    };
+
     const registerFromText = async (chunk: string) => {
       const named = await filterExistingTmpPaths(extractTmpBasenameCandidates(chunk));
       const paths = [...new Set([...extractTmpPaths(chunk), ...named])];
@@ -738,6 +815,16 @@ app.post("/api/chat", requireAuth, async (c) => {
 
     try {
       touchRoomActivity(room.id);
+      try {
+        recorder = await startRecorder({
+          roomId: room.id,
+          messageId: assistantMessageId,
+          folder: room.folder,
+          startedAt: turnStartedAt,
+        });
+      } catch (err) {
+        console.error(`[console] recorder start failed messageId=${assistantMessageId}`, err);
+      }
       if (!(await cursorWindowOpen(room.cdpTitle))) {
         broadcast(room.id, {
           type: "status",
@@ -759,6 +846,7 @@ app.post("/api/chat", requireAuth, async (c) => {
         handlers: {
           onText: (chunk) => {
             assistantText += chunk;
+            recordConsole("assistant", chunk);
             broadcast(room.id, {
               type: "assistant_token",
               data: {
@@ -774,6 +862,7 @@ app.post("/api/chat", requireAuth, async (c) => {
           },
           onReplace: (fullText) => {
             assistantText = fullText;
+            recordConsole("assistant-replace", fullText);
             broadcast(room.id, {
               type: "assistant_replace",
               data: {
@@ -788,6 +877,7 @@ app.post("/api/chat", requireAuth, async (c) => {
             void registerFromText(fullText);
           },
           onStatus: (message) => {
+            recordConsole("status", message);
             broadcast(room.id, {
               type: "status",
               data: { message, messageId: assistantMessageId },
@@ -795,6 +885,11 @@ app.post("/api/chat", requireAuth, async (c) => {
             });
           },
           onActivity: (lines) => {
+            const activityKey = (lines || []).join("\n");
+            if (activityKey && activityKey !== lastActivityKey) {
+              lastActivityKey = activityKey;
+              recordConsole("activity", activityKey);
+            }
             broadcast(room.id, {
               type: "agent_activity",
               data: {
@@ -807,16 +902,37 @@ app.post("/api/chat", requireAuth, async (c) => {
             });
           },
           onDecision: (decision) => {
+            recordConsole("decision", decision ? JSON.stringify(decision) : "(cleared)");
             if (decision) {
               setPendingDecision(room.id, decision);
             } else if (getPendingDecision(room.id)) {
               clearPendingDecision(room.id);
             }
           },
+          onConsoleChunk: (chunk) => {
+            recordConsole(chunk.kind, chunk.text);
+          },
+          onConsoleGap: (start, end, kind) => {
+            recorder?.noteGap(start, end, kind);
+            broadcastConsoleChunk(
+              "gap",
+              `${kind} ${new Date(start).toISOString()} .. ${new Date(end).toISOString()}`,
+            );
+          },
+          consoleRecorder: recorder ?? undefined,
         },
       });
 
       await registerFromText(assistantText);
+
+      endReasonForLog = result.endReason || result.status || "finished";
+      needsConsoleTail =
+        config.backend === "cdp" &&
+        ["shell-background", "released", "timeout", "stall", "empty"].includes(endReasonForLog);
+      recorder?.captureTranscript();
+      const consoleLog = recorder
+        ? recorder.finalizeTurn(endReasonForLog, needsConsoleTail)
+        : undefined;
 
       const completedAt = Date.now();
       const artifactPaths = [...seenPaths];
@@ -830,6 +946,7 @@ app.post("/api/chat", requireAuth, async (c) => {
         startedBy,
         status: result.status || "finished",
         artifactPaths,
+        ...(consoleLog ? { consoleLog } : {}),
       };
       try {
         await appendHistory(room.id, assistantMessage);
@@ -851,6 +968,7 @@ app.post("/api/chat", requireAuth, async (c) => {
       const message = err instanceof Error ? err.message : tApi(locale, "unknown_error");
       const completedAt = Date.now();
       if (assistantText.trim() || seenPaths.size > 0) {
+        const consoleLog = recorder ? recorder.finalizeTurn("error", false) : undefined;
         const partial = {
           id: assistantMessageId,
           role: "assistant" as const,
@@ -861,6 +979,7 @@ app.post("/api/chat", requireAuth, async (c) => {
           startedBy,
           status: "error",
           artifactPaths: [...seenPaths],
+          ...(consoleLog ? { consoleLog } : {}),
         };
         try {
           await appendHistory(room.id, partial);
@@ -883,6 +1002,68 @@ app.post("/api/chat", requireAuth, async (c) => {
       });
       console.error(`[chat] turn failed messageId=${assistantMessageId}`, message);
     } finally {
+      if (consoleFlushTimer) {
+        clearTimeout(consoleFlushTimer);
+        consoleFlushTimer = null;
+        flushConsoleBuffer();
+      }
+      if (recorder && !consoleFinalDone) {
+        consoleFinalDone = true;
+        const rec = recorder;
+        if (needsConsoleTail) {
+          // Console was released early: keep capturing in the background and
+          // repackage when Cursor goes idle, then point history/bubble at it.
+          void (async () => {
+            let info = rec.meta();
+            let tailComplete = false;
+            try {
+              const tail = await tailConsoleAfterTurn({
+                target: room.cdpTitle,
+                reopenWindow: () => ensureRoomWindow(room),
+                handlers: {
+                  onText: () => {},
+                  onStatus: () => {},
+                  onConsoleChunk: (chunk) => {
+                    rec.append(chunk.kind, chunk.text);
+                    broadcastConsoleChunk(chunk.kind, chunk.text);
+                  },
+                  onConsoleGap: (start, end, kind) => {
+                    rec.noteGap?.(start, end, kind);
+                  },
+                  consoleRecorder: rec,
+                },
+              });
+              tailComplete = tail.tailComplete;
+              info = rec.finalizeFinal(`tail-${tail.reason}`, tail.tailComplete);
+            } catch (err) {
+              console.error(`[console] tail failed messageId=${assistantMessageId}`, err);
+              try {
+                info = rec.finalizeFinal("tail-error", false);
+              } catch {
+                // ignore
+              }
+            }
+            await updateHistoryConsoleLog(room.id, assistantMessageId, info).catch(() => false);
+            broadcast(room.id, {
+              type: "console_updated",
+              data: { messageId: assistantMessageId, consoleLog: info, tailComplete },
+              at: Date.now(),
+            });
+            console.log(
+              `[console] tail done room=${room.id} messageId=${assistantMessageId} complete=${tailComplete} bytes=${info.bytes}`,
+            );
+          })();
+        } else {
+          try {
+            rec.finalizeFinal(
+              endReasonForLog,
+              endReasonForLog === "stable+grace" || endReasonForLog === "finished",
+            );
+          } catch {
+            // bundle was already built by finalizeTurn; download still works
+          }
+        }
+      }
       touchRoomActivity(room.id);
       setStreamingMessageId(room.id, null);
       if (!getPendingDecision(room.id)) {
@@ -1152,6 +1333,13 @@ app.use(
 
 async function main(): Promise<void> {
   await initStore();
+  const recoveredConsoles = await recoverInterruptedConsoles().catch((err) => {
+    console.error("[console] recovery failed", err);
+    return 0;
+  });
+  if (recoveredConsoles > 0) {
+    console.log(`[console] recovered ${recoveredConsoles} interrupted capture(s)`);
+  }
   await prepareWorkspaceBase();
   void ensureAllWindows();
   startIdleWindowCloser();

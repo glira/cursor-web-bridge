@@ -90,7 +90,7 @@ export async function runChatTurn(opts: {
   handlers: StreamHandlers;
   target?: string;
   reopenWindow?: () => Promise<void>;
-}): Promise<{ agentId: string; runId: string; status: string }> {
+}): Promise<{ agentId: string; runId: string; status: string; endReason?: string }> {
     if (config.backend === "cdp") {
       const prompt = buildPrompt(opts.text, opts.attachments);
       if (!prompt.trim()) {
@@ -135,11 +135,25 @@ export async function runChatTurn(opts: {
 
     console.log(`[agent] run started agentId=${agent.agentId} runId=${run.id}`);
 
+    const describeEvent = (evt: unknown): string => {
+      try {
+        const text = JSON.stringify(evt) ?? String(evt);
+        return text.length > 20_000 ? `${text.slice(0, 20_000)}…[truncado]` : text;
+      } catch {
+        return String(evt);
+      }
+    };
+
     for await (const event of run.stream()) {
       if (event.type === "assistant") {
         for (const block of event.message.content) {
           if (block.type === "text" && block.text) {
             opts.handlers.onText(block.text);
+          } else {
+            opts.handlers.onConsoleChunk?.({
+              kind: "sdk:assistant-block",
+              text: describeEvent(block),
+            });
           }
         }
         continue;
@@ -150,11 +164,21 @@ export async function runChatTurn(opts: {
         const status =
           "status" in event && typeof event.status === "string" ? event.status : "running";
         opts.handlers.onActivity?.([`${name} (${status})`]);
+        // Full event (args/result when present) goes to the console capture,
+        // not just the short "name (status)" activity line.
+        opts.handlers.onConsoleChunk?.({
+          kind: "sdk:tool_call",
+          text: describeEvent(event),
+        });
         continue;
       }
 
       if (event.type === "thinking") {
         opts.handlers.onActivity?.(["Thinking…"]);
+        opts.handlers.onConsoleChunk?.({
+          kind: "sdk:thinking",
+          text: describeEvent(event),
+        });
         continue;
       }
 
@@ -162,7 +186,17 @@ export async function runChatTurn(opts: {
         const status =
           "status" in event && typeof event.status === "string" ? event.status : "RUNNING";
         opts.handlers.onActivity?.([`Status: ${status}`]);
+        opts.handlers.onConsoleChunk?.({
+          kind: "sdk:status",
+          text: describeEvent(event),
+        });
+        continue;
       }
+
+      opts.handlers.onConsoleChunk?.({
+        kind: `sdk:${String((event as { type?: unknown }).type || "event")}`,
+        text: describeEvent(event),
+      });
     }
 
     opts.handlers.onActivity?.([]);

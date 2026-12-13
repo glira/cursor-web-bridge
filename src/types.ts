@@ -11,6 +11,21 @@ export type PendingDecision = {
   options: DecisionOption[];
 };
 
+export type ConsoleChunk = {
+  kind: string;
+  text: string;
+};
+
+/** Minimal recorder surface the CDP bridge/SDK driver need (no import cycle). */
+export type ConsoleRecorderLike = {
+  append: (kind: string, text: string) => void;
+  noteGap?: (start: number, end: number, kind: string) => void;
+  /** Returns new terminal output as chunks (caller records/forwards them). */
+  pollTerminals?: () => ConsoleChunk[];
+  /** Copies the agent transcript if one changed during the turn. */
+  captureTranscript?: () => string | null;
+};
+
 export type StreamHandlers = {
   onText: (chunk: string) => void;
   onStatus: (message: string) => void;
@@ -20,4 +35,9 @@ export type StreamHandlers = {
   onReplace?: (fullText: string) => void;
   /** Cursor Allow / Ask questions card in the IDE (CDP). null when it disappears. */
   onDecision?: (decision: PendingDecision | null) => void;
+  /** Raw console output (DOM tool cards, SDK events, gaps). Recorded by the server. */
+  onConsoleChunk?: (chunk: ConsoleChunk) => void;
+  onConsoleGap?: (start: number, end: number, kind: string) => void;
+  /** Per-turn console recorder (CDP polls terminals/DOM through it). */
+  consoleRecorder?: ConsoleRecorderLike;
 };

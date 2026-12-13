@@ -18,6 +18,10 @@ const dictionaries = {
     "chat.liveJoin": "Join live",
     "chat.liveLeave": "Leave",
     "chat.agentActivity": "Agent activity",
+    "console.title": "Console",
+    "console.downloadLog": "Full output (.log)",
+    "console.downloadZip": "Full output (.zip)",
+    "console.capturing": "capturing…",
     "chat.composerPlaceholder":
       "Write a message… (Shift+Enter for a new line). Typing is mirrored live in the room.",
     "chat.attach": "Attach",
@@ -122,6 +126,10 @@ const dictionaries = {
     "chat.liveJoin": "Entrar no live",
     "chat.liveLeave": "Sair",
     "chat.agentActivity": "Atividade do agente",
+    "console.title": "Console",
+    "console.downloadLog": "Saída completa (.log)",
+    "console.downloadZip": "Saída completa (.zip)",
+    "console.capturing": "capturando…",
     "chat.composerPlaceholder":
       "Escreva sua mensagem… (Shift+Enter para nova linha). Digitação espelhada ao vivo na sala.",
     "chat.attach": "Anexar",

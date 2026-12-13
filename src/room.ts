@@ -13,6 +13,8 @@ export type RoomEventType =
   | "assistant_token"
   | "assistant_replace"
   | "assistant_done"
+  | "console_chunk"
+  | "console_updated"
   | "status"
   | "agent_activity"
   | "composer_draft"
@@ -244,6 +246,7 @@ export function broadcast(roomId: string, event: RoomEvent): void {
   if (
     event.type !== "assistant_token" &&
     event.type !== "composer_draft" &&
+    event.type !== "console_chunk" &&
     event.type !== "rtc_signal"
   ) {
     console.log(

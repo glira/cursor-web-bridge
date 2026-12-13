@@ -19,7 +19,7 @@ import {
   validateDisplayName,
 } from "./auth.js";
 import { runChatTurn, type ChatAttachmentMeta, type ChatImage } from "./agent.js";
-import { checkCdpHealth, clickDecision, cursorWindowOpen } from "./cdp/bridge.js";
+import { checkCdpHealth, clickDecision, cursorWindowOpen, requestTurnRelease } from "./cdp/bridge.js";
 import { storeUploadedFile } from "./uploads.js";
 import {
   createFileReadStream,
@@ -996,6 +996,18 @@ app.post("/api/decision", requireAuth, async (c) => {
       500,
     );
   }
+});
+
+app.post("/api/turn/release", requireAuth, async (c) => {
+  const user = getSessionUser(c)!;
+  if (config.backend !== "cdp") {
+    return apiError(c, "turn_release_sdk_unsupported", 409);
+  }
+  const room = await readyRoom(c, (c.req.query("room") || "").trim() || GENERAL_ROOM_ID);
+  if (isResponse(room)) return room;
+  const released = requestTurnRelease(room.cdpTitle);
+  console.log(`[turn-release] room=${room.id} by=${user.displayName} released=${released}`);
+  return c.json({ ok: true, released });
 });
 
 app.post("/api/upload", requireAuth, async (c) => {

@@ -11,11 +11,7 @@ const CHAT_INPUT_SELECTORS = [
 ];
 
 /** How many unchanged polls before we even start the post-idle grace window. */
-const STABLE_TICKS_REQUIRED = 15;
-/** Quiet gap before finish when the Stop button was never seen. */
-const IDLE_GRACE_MS = 25_000;
-/** Longer quiet gap after Stop was seen, so a pause between tools does not end the turn. */
-const IDLE_GRACE_AFTER_GENERATING_MS = 90_000;
+const STABLE_TICKS_REQUIRED = 5;
 
 function activitySignature(lines: string[]): string {
   if (lines.length === 0) return "";
@@ -34,7 +30,12 @@ type ChatSnapshot = {
   humanCount: number;
   assistantTexts: string[];
   lastHuman: string;
+  /** Alias of agentRunning, kept for existing callers. */
   generating: boolean;
+  /** Composer Stop visible (agent still working). */
+  agentRunning: boolean;
+  /** A shell/tool command Stop ("Stop command") is visible in the chat. */
+  shellRunning: boolean;
   /** Historical tool/status lines for the activity strip (may linger in DOM). */
   activityLines: string[];
   /** True only for live-in-progress signals — drives turn end. */
@@ -47,17 +48,29 @@ type ClickWaiter = {
   resolve: (result: ClickDecisionResult) => void;
 };
 
-type TurnSlot = { active: boolean; waiter: ClickWaiter | null };
+type TurnSlot = { active: boolean; waiter: ClickWaiter | null; releaseRequested: boolean };
 
 const turnSlots = new Map<string, TurnSlot>();
 
 function turnSlot(key: string): TurnSlot {
   let slot = turnSlots.get(key);
   if (!slot) {
-    slot = { active: false, waiter: null };
+    slot = { active: false, waiter: null, releaseRequested: false };
     turnSlots.set(key, slot);
   }
   return slot;
+}
+
+/**
+ * Ask the running turn for this window to stop being watched and release the
+ * room console. Does not click Stop in Cursor; the agent may keep working
+ * there, the bridge just stops holding the room busy.
+ */
+export function requestTurnRelease(needle: string): boolean {
+  const slot = turnSlot(needle);
+  if (!slot.active) return false;
+  slot.releaseRequested = true;
+  return true;
 }
 
 function decisionKey(decision: PendingDecision | null): string {
@@ -207,14 +220,21 @@ async function snapshotChat(client: CdpClient): Promise<ChatSnapshot> {
       `
     const humans = [...document.querySelectorAll('[data-message-role="human"]')];
     const assistants = [...document.querySelectorAll('[data-message-role="ai"][data-message-kind="assistant"]')];
-    const generating = !!(
-      document.querySelector('[aria-label*="Stop" i]') ||
-      document.querySelector('button[aria-label*="Stop" i]') ||
-      document.querySelector('.composer-stop-button') ||
-      document.querySelector('[class*="generating"]') ||
-      document.querySelector('[class*="stop-generating"]') ||
-      document.querySelector('[data-stop-button]')
-    );
+    const stopEls = [...document.querySelectorAll('[aria-label*="Stop" i], [data-stop-button], .composer-stop-button')];
+    function isShellStop(el) {
+      const label = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+      const cls = typeof el.className === 'string' ? el.className : ((el.className && el.className.baseVal) || '');
+      return label === 'stop command' || cls.includes('ui-shell-tool-call__glass-stop') || cls.includes('tool-call');
+    }
+    const shellRunning =
+      !!document.querySelector('.ui-shell-tool-call__glass-stop') ||
+      stopEls.some(isShellStop);
+    const agentRunning =
+      stopEls.some((el) => !isShellStop(el)) ||
+      !!document.querySelector('.composer-stop-button') ||
+      !!document.querySelector('[class*="generating"]') ||
+      !!document.querySelector('[class*="stop-generating"]');
+    const generating = agentRunning;
 
     // Historical / informational (shown in the panel; must NOT block turn end).
     const historyRe = /^(Exploring|Explored|Planning next moves|Thinking|Reading|Searching|Running|Wrote|Edited|Confirmando|Analisando|Considered|Grep|Shell|Query|Web search|Listed|Glob)/i;
@@ -262,6 +282,8 @@ async function snapshotChat(client: CdpClient): Promise<ChatSnapshot> {
       assistantTexts: assistants.map((el) => (el.innerText || '').trim()),
       lastHuman: humans.length ? (humans[humans.length - 1].innerText || '').trim() : '',
       generating,
+      agentRunning,
+      shellRunning,
       activityLines,
       liveWorking,
       pendingDecision: (function () { try { return collectPendingDecision(); } catch (e) { return null; } })(),
@@ -516,6 +538,7 @@ export async function runCdpChatTurn(opts: {
   let active = await connectToWorkbench(needle);
   opts.handlers.onStatus(`cdp=${active.target.title || active.target.id} (want=${needle})`);
   slot.active = true;
+  slot.releaseRequested = false;
   let stalledSince: number | null = null;
   let stallCount = 0;
   let lastReopenAt = 0;
@@ -552,6 +575,10 @@ export async function runCdpChatTurn(opts: {
     let activitySig = "";
     let lastDiagAt = 0;
     let stillWorkingAtEnd = false;
+    let lastDecisionKey = "";
+    let lastChangeAt = Date.now();
+    let lastAgentRunning = false;
+    let lastShellRunning = false;
     const activityPrev = { value: "" };
     const decisionPrev = { value: "" };
     const turnStart = Date.now();
@@ -607,8 +634,19 @@ export async function runCdpChatTurn(opts: {
       if (snap.generating) sawGenerating = true;
       if (snap.liveWorking) sawLiveWorking = true;
       if (snap.activityLines.length > 0) sawActivityHist = true;
+      lastAgentRunning = Boolean(snap.agentRunning);
+      lastShellRunning = Boolean(snap.shellRunning);
+
+      if (slot.releaseRequested) {
+        endReason = "released";
+        break;
+      }
 
       emitDecision(opts.handlers, snap, decisionPrev);
+      if (decisionPrev.value !== lastDecisionKey) {
+        lastDecisionKey = decisionPrev.value;
+        lastChangeAt = Date.now();
+      }
       emitActivity(opts.handlers, snap, activityPrev);
 
       const assistants = snap.assistantTexts;
@@ -634,7 +672,7 @@ export async function runCdpChatTurn(opts: {
       if (Date.now() - lastDiagAt > 5_000) {
         lastDiagAt = Date.now();
         console.log(
-          `[cdp] stillWorking generating=${snap.generating} live=${snap.liveWorking} decision=${snap.pendingDecision?.kind || "-"} activityHist=${snap.activityLines.length} len=${lastAssistant.length} stable=${stableTicks} elapsed=${Date.now() - turnStart}ms deadlineLeft=${Math.max(0, deadline - Date.now())}ms`,
+          `[cdp] stillWorking agent=${snap.agentRunning} shell=${snap.shellRunning} live=${snap.liveWorking} decision=${snap.pendingDecision?.kind || "-"} activityHist=${snap.activityLines.length} len=${lastAssistant.length} stable=${stableTicks} elapsed=${Date.now() - turnStart}ms deadlineLeft=${Math.max(0, deadline - Date.now())}ms`,
         );
       }
 
@@ -656,13 +694,26 @@ export async function runCdpChatTurn(opts: {
           opts.handlers.onText(`\n${candidate}`);
         }
         lastAssistant = candidate;
+        lastChangeAt = Date.now();
         stableTicks = 0;
         idleSince = null;
       } else if (stillWorking || activityAdvanced) {
+        if (activityAdvanced) lastChangeAt = Date.now();
         stableTicks = 0;
         idleSince = null;
       } else {
         stableTicks += 1;
+      }
+
+      if (
+        snap.agentRunning &&
+        snap.shellRunning &&
+        !snap.pendingDecision &&
+        lastAssistant.trim().length > 0 &&
+        Date.now() - lastChangeAt >= config.cdpShellStaleMs
+      ) {
+        endReason = "shell-background";
+        break;
       }
 
       if (stillWorking) {
@@ -670,7 +721,7 @@ export async function runCdpChatTurn(opts: {
         continue;
       }
 
-      const graceMs = sawGenerating ? IDLE_GRACE_AFTER_GENERATING_MS : IDLE_GRACE_MS;
+      const graceMs = config.cdpIdleGraceMs;
       const readyToGrace =
         lastAssistant.length > 0 &&
         stableTicks >= STABLE_TICKS_REQUIRED &&
@@ -699,6 +750,12 @@ export async function runCdpChatTurn(opts: {
       opts.handlers.onActivity?.(["Cursor travado ou reiniciando"]);
     } else if (endReason === "stable+grace") {
       status = "finished";
+    } else if (endReason === "shell-background") {
+      opts.handlers.onStatus("Comando ainda rodando no Cursor; console liberado");
+      status = lastAssistant ? "finished" : "empty";
+    } else if (endReason === "released") {
+      opts.handlers.onStatus("Console liberado pelo painel");
+      status = lastAssistant ? "finished" : "empty";
     } else if (!lastAssistant) {
       opts.handlers.onStatus("sem texto assistente detectado (talvez ainda gerando no IDE)");
       endReason = "empty";
@@ -714,7 +771,7 @@ export async function runCdpChatTurn(opts: {
     }
 
     console.log(
-      `[cdp] turn end reason=${endReason} status=${status} len=${lastAssistant.length} elapsed=${Date.now() - turnStart}ms stillWorkingAtEnd=${stillWorkingAtEnd} sawGenerating=${sawGenerating} sawLive=${sawLiveWorking} sawActivityHist=${sawActivityHist}`,
+      `[cdp] turn end reason=${endReason} status=${status} len=${lastAssistant.length} elapsed=${Date.now() - turnStart}ms stillWorkingAtEnd=${stillWorkingAtEnd} agent=${lastAgentRunning} shell=${lastShellRunning} sawGenerating=${sawGenerating} sawLive=${sawLiveWorking} sawActivityHist=${sawActivityHist}`,
     );
     if (status !== "timeout") {
       opts.handlers.onActivity?.([]);
@@ -731,6 +788,7 @@ export async function runCdpChatTurn(opts: {
       slot.waiter = null;
     }
     slot.active = false;
+    slot.releaseRequested = false;
     active.client.disconnect();
   }
 }

@@ -55,6 +55,7 @@ let currentRoom = localStorage.getItem("bridgeRoom") || "geral";
 let liveRoom = "geral";
 let canPublish = false;
 const publishBtn = document.getElementById("publish");
+const releaseBtn = document.getElementById("release");
 /** @type {{ id: string, title: string, status: string, statusError?: string, busy?: boolean, busyBy?: { displayName?: string } | null, removable?: boolean, sharedDeps?: boolean }[]} */
 let rooms = [];
 /** @type {EventSource | null} */
@@ -570,6 +571,7 @@ function setBusy(busy, by, reason = "") {
   roomBusy = Boolean(busy);
   sendBtn.disabled = roomBusy;
   clearHistoryBtn.disabled = roomBusy;
+  if (releaseBtn) releaseBtn.hidden = !roomBusy;
   console.debug(
     `[ui] setBusy busy=${roomBusy} by=${by?.displayName ?? "-"} reason=${reason || "-"}`,
   );
@@ -1598,6 +1600,29 @@ if (publishBtn) {
     } finally {
       publishBtn.disabled = false;
       publishBtn.textContent = previous;
+    }
+  });
+}
+
+if (releaseBtn) {
+  releaseBtn.addEventListener("click", async () => {
+    releaseBtn.disabled = true;
+    try {
+      const res = await fetch(`/api/turn/release?${roomQuery()}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: currentRoom }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        location.href = "/";
+        return;
+      }
+      if (!res.ok) throw new Error(data.error || t("chat.releaseFailed"));
+    } catch (err) {
+      appendSystem(err instanceof Error ? err.message : t("chat.releaseFailed"));
+    } finally {
+      releaseBtn.disabled = false;
     }
   });
 }

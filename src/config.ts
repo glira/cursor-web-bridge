@@ -61,6 +61,12 @@ export const config = {
   cdpMaxTimeoutMs: Number(process.env.CDP_MAX_TIMEOUT_MS || 2_700_000),
   // Consecutive time without a readable Cursor window before the turn stops as timeout.
   cdpStallMaxMs: Number(process.env.CDP_STALL_MAX_MS || 180_000),
+  // Quiet gap after the assistant text stops changing before the turn is
+  // considered finished and the console is released (default 8s).
+  cdpIdleGraceMs: Number(process.env.CDP_IDLE_GRACE_MS || 8_000),
+  // If only a long-running shell command remains and nothing in the chat
+  // changes for this long, release the console (default 3 min).
+  cdpShellStaleMs: Number(process.env.CDP_SHELL_STALE_MS || 180_000),
   // Close extra-tab windows after this many idle minutes. 0 disables it.
   roomIdleCloseMin: Number(process.env.ROOM_IDLE_CLOSE_MIN || 0),
   // Refuse a new turn when the data disk has less than this many MB free.

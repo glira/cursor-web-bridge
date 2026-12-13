@@ -38,6 +38,8 @@ const messages: Record<UiLocale, Record<string, string>> = {
     decision_click_failed: "Could not click the option in Cursor.",
     decision_sdk_unsupported:
       "Team decisions are only available in CDP mode. SDK mode auto-runs tools.",
+    turn_release_sdk_unsupported:
+      "Releasing the console from the panel is only available in CDP mode.",
     invalid_login: "Invalid username or password",
     forbidden: "You do not have permission to do that.",
     room_unknown: "That tab does not exist.",
@@ -97,6 +99,8 @@ const messages: Record<UiLocale, Record<string, string>> = {
     decision_click_failed: "Não foi possível clicar na opção no Cursor.",
     decision_sdk_unsupported:
       "Decisões do time só existem no modo CDP. O modo SDK executa as ferramentas sozinho.",
+    turn_release_sdk_unsupported:
+      "Liberar o console pelo painel só existe no modo CDP.",
     invalid_login: "Usuário ou senha inválidos",
     forbidden: "Você não tem permissão para isso.",
     room_unknown: "Essa aba não existe.",

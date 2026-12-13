@@ -371,19 +371,15 @@ function pollTerminalsInto(
 /**
  * Full blocks of the current turn (everything after the last human message):
  * assistant text, tool/shell cards (with visible output), thinking, diffs.
- * Collapsed tool outputs are expanded first so innerText carries the output.
+ * Read-only: never clicks toggles — clicking an [aria-expanded="false"] element
+ * inside a shell card opens the Auto-Run menu. Full shell output arrives via
+ * the terminal tail and the transcript instead.
  */
 export async function snapshotTurnDom(client: CdpClient): Promise<TurnBlock[]> {
   const blocks = await client.evaluate<TurnBlock[]>(
     `(() => {
     const humans = [...document.querySelectorAll('[data-message-role="human"]')];
     const lastHuman = humans.length ? humans[humans.length - 1] : null;
-
-    const toolContainers = [...document.querySelectorAll('[class*="tool-call"], [class*="ui-shell-tool-call"]')];
-    for (const container of toolContainers) {
-      const toggles = container.querySelectorAll('[aria-expanded="false"]');
-      for (const toggle of toggles) { try { toggle.click(); } catch (e) {} }
-    }
 
     function kindOf(el) {
       const cls = typeof el.className === 'string' ? el.className : ((el.className && el.className.baseVal) || '');

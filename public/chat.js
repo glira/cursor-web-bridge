@@ -69,6 +69,8 @@ let roomEvents = null;
 /** @type {EventSource | null} */
 let statusEvents = null;
 let roomBusy = false;
+let cursorWorking = false;
+let busyByCurrent = null;
 /** @type {Map<string, HTMLElement>} */
 const bubbleById = new Map();
 /** @type {Map<string, any>} */
@@ -678,24 +680,39 @@ function startTurnClock(startedAt) {
   turnClockTimer = setInterval(tick, 1000);
 }
 
-function setBusy(busy, by, reason = "") {
-  roomBusy = Boolean(busy);
-  sendBtn.disabled = roomBusy;
-  clearHistoryBtn.disabled = roomBusy;
-  if (releaseBtn) releaseBtn.hidden = !roomBusy;
-  console.debug(
-    `[ui] setBusy busy=${roomBusy} by=${by?.displayName ?? "-"} reason=${reason || "-"}`,
-  );
-  if (roomBusy && by?.displayName) {
+function updateBusyLabel() {
+  if (roomBusy && busyByCurrent?.displayName) {
     busyLabel.hidden = false;
-    busyLabel.textContent = t("ui.replyingBy", { name: by.displayName });
+    busyLabel.textContent = t("ui.replyingBy", { name: busyByCurrent.displayName });
   } else if (roomBusy) {
     busyLabel.hidden = false;
     busyLabel.textContent = t("ui.replying");
+  } else if (cursorWorking) {
+    busyLabel.hidden = false;
+    busyLabel.textContent = t("ui.cursorWorking");
   } else {
     busyLabel.hidden = true;
     busyLabel.textContent = "";
   }
+}
+
+function setCursorWorkingState(working) {
+  cursorWorking = Boolean(working);
+  sendBtn.disabled = roomBusy || cursorWorking;
+  clearHistoryBtn.disabled = roomBusy || cursorWorking;
+  updateBusyLabel();
+}
+
+function setBusy(busy, by, reason = "") {
+  roomBusy = Boolean(busy);
+  busyByCurrent = by || null;
+  sendBtn.disabled = roomBusy || cursorWorking;
+  clearHistoryBtn.disabled = roomBusy || cursorWorking;
+  if (releaseBtn) releaseBtn.hidden = !roomBusy;
+  console.debug(
+    `[ui] setBusy busy=${roomBusy} by=${by?.displayName ?? "-"} reason=${reason || "-"}`,
+  );
+  updateBusyLabel();
   if (!roomBusy) {
     renderActivity([]);
     stopTurnClock();
@@ -879,6 +896,7 @@ function applySnapshot(snapshot) {
 
   renderPresence(snapshot.members || []);
   setBusy(snapshot.busy, snapshot.busyBy, "snapshot");
+  setCursorWorkingState(snapshot.cursorWorking);
   renderActivity([]);
   renderDecision(snapshot.pendingDecision || null);
   rtc.handleEvent("snapshot", snapshot);
@@ -962,6 +980,7 @@ function connectEvents() {
     try {
       const data = JSON.parse(ev.data);
       setBusy(data.busy, data.by, "sse-busy");
+      setCursorWorkingState(data.cursorWorking);
       if (data.busy) startTurnClock(Date.now());
     } catch {
       /* ignore */
@@ -1441,6 +1460,7 @@ async function ensureAuth() {
   syncLivePanel();
   renderTabs();
   setBusy(data.busy, data.busyBy, "/api/me");
+  setCursorWorkingState(data.cursorWorking);
   renderDecision(data.pendingDecision || null);
   return data;
 }
@@ -1770,8 +1790,8 @@ if (releaseBtn) {
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (roomBusy) {
-    console.warn("[ui] submit blocked: roomBusy=true");
+  if (roomBusy || cursorWorking) {
+    console.warn(`[ui] submit blocked: roomBusy=${roomBusy} cursorWorking=${cursorWorking}`);
     return;
   }
 

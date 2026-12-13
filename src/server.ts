@@ -19,7 +19,7 @@ import {
   validateDisplayName,
 } from "./auth.js";
 import { runChatTurn, type ChatAttachmentMeta, type ChatImage } from "./agent.js";
-import { checkCdpHealth, clickDecision, cursorWindowOpen, requestTurnRelease, tailConsoleAfterTurn } from "./cdp/bridge.js";
+import { checkCdpHealth, clickDecision, cursorWindowOpen, inspectCursorWindow, requestTurnRelease, tailConsoleAfterTurn } from "./cdp/bridge.js";
 import {
   clearConsoles,
   recoverInterruptedConsoles,
@@ -54,8 +54,10 @@ import {
   claimDecision,
   clearPendingDecision,
   getBusyBy,
+  getCursorWorkingReason,
   getPendingDecision,
   heartbeatPresence,
+  isCursorWorking,
   isRoomBusy,
   joinRtc,
   leaveRtc,
@@ -64,6 +66,7 @@ import {
   publishArtifacts,
   relayRtcSignal,
   releaseDecisionClaim,
+  setCursorWorking,
   setPendingDecision,
   setRoomBusy,
   getStreamingMessageId,
@@ -222,6 +225,8 @@ app.get("/api/me", async (c) => {
     room: active?.id ?? null,
     busy: active ? isRoomBusy(active.id) : false,
     busyBy: active ? getBusyBy(active.id) : null,
+    cursorWorking: active ? isCursorWorking(active.id) : false,
+    cursorWorkingReason: active ? getCursorWorkingReason(active.id) : null,
     pendingDecision: active ? getPendingDecision(active.id) : null,
     rooms: rooms.map((item) => ({
       id: item.id,
@@ -232,6 +237,8 @@ app.get("/api/me", async (c) => {
       removable: item.removable,
       busy: isRoomBusy(item.id),
       busyBy: getBusyBy(item.id),
+      cursorWorking: isCursorWorking(item.id),
+      cursorWorkingReason: getCursorWorkingReason(item.id),
     })),
     rtc: {
       iceServers: config.rtcIceServers,
@@ -678,6 +685,26 @@ app.post("/api/chat", requireAuth, async (c) => {
     );
   }
 
+  // A released turn may still be executing inside Cursor. Sending a new
+  // prompt now would interrupt it (new_message_submitted), so confirm the
+  // real window state over CDP before typing anything into the composer.
+  if (config.backend === "cdp") {
+    if (!(await cursorWindowOpen(room.cdpTitle))) {
+      await ensureRoomWindow(room).catch(() => undefined);
+    }
+    const inspected = await inspectCursorWindow(room.cdpTitle);
+    if (inspected.state !== "idle") {
+      const reason = inspected.state === "busy" ? inspected.reason : "cdp-unknown";
+      setCursorWorking(room.id, reason);
+      console.log(`[chat] reject room=${room.id} reason=cursor-working:${reason}`);
+      return apiError(c, "cursor_still_working", 409);
+    }
+    if (isCursorWorking(room.id)) {
+      setCursorWorking(room.id, null);
+      console.log(`[chat] allow room=${room.id} cursor=idle`);
+    }
+  }
+
   const freeMb = await diskFreeMb(config.dataDir);
   if (freeMb < config.diskMinFreeMb) {
     return apiError(c, "disk_full", 507);
@@ -1020,7 +1047,10 @@ app.post("/api/chat", requireAuth, async (c) => {
               const tail = await tailConsoleAfterTurn({
                 target: room.cdpTitle,
                 reopenWindow: () => ensureRoomWindow(room),
-                onWorking: () => touchRoomActivity(room.id),
+                onWorking: () => {
+                  touchRoomActivity(room.id);
+                  setCursorWorking(room.id, getCursorWorkingReason(room.id) ?? "tail-working");
+                },
                 handlers: {
                   onText: () => {},
                   onStatus: () => {},
@@ -1036,12 +1066,40 @@ app.post("/api/chat", requireAuth, async (c) => {
               });
               tailComplete = tail.tailComplete;
               info = rec.finalizeFinal(`tail-${tail.reason}`, tail.tailComplete);
+              // Reaching the tail cap is not proof Cursor finished; only a
+              // confirmed idle window clears the prompt lock.
+              if (tail.reason === "idle") {
+                setCursorWorking(room.id, null);
+              } else {
+                const inspected = await inspectCursorWindow(room.cdpTitle);
+                if (inspected.state === "idle") {
+                  setCursorWorking(room.id, null);
+                } else {
+                  setCursorWorking(
+                    room.id,
+                    inspected.state === "busy"
+                      ? inspected.reason
+                      : (getCursorWorkingReason(room.id) ?? "cdp-unknown"),
+                  );
+                }
+              }
             } catch (err) {
               console.error(`[console] tail failed messageId=${assistantMessageId}`, err);
               try {
                 info = rec.finalizeFinal("tail-error", false);
               } catch {
                 // ignore
+              }
+              const inspected = await inspectCursorWindow(room.cdpTitle);
+              if (inspected.state === "idle") {
+                setCursorWorking(room.id, null);
+              } else {
+                setCursorWorking(
+                  room.id,
+                  inspected.state === "busy"
+                    ? inspected.reason
+                    : (getCursorWorkingReason(room.id) ?? "cdp-unknown"),
+                );
               }
             }
             await updateHistoryConsoleLog(room.id, assistantMessageId, info).catch(() => false);
@@ -1051,7 +1109,7 @@ app.post("/api/chat", requireAuth, async (c) => {
               at: Date.now(),
             });
             console.log(
-              `[console] tail done room=${room.id} messageId=${assistantMessageId} complete=${tailComplete} bytes=${info.bytes}`,
+              `[console] tail done room=${room.id} messageId=${assistantMessageId} complete=${tailComplete} bytes=${info.bytes} cursorWorking=${isCursorWorking(room.id)}`,
             );
           })();
         } else {
@@ -1067,6 +1125,16 @@ app.post("/api/chat", requireAuth, async (c) => {
       }
       touchRoomActivity(room.id);
       setStreamingMessageId(room.id, null);
+      // The bridge releasing its observation does not mean Cursor finished:
+      // keep the prompt lock while a decision is pending or the console tail
+      // is still following background work.
+      if (getPendingDecision(room.id)) {
+        setCursorWorking(room.id, "decision");
+      } else if (needsConsoleTail) {
+        setCursorWorking(room.id, endReasonForLog || "shell-background");
+      } else {
+        setCursorWorking(room.id, null);
+      }
       if (!getPendingDecision(room.id)) {
         setRoomBusy(room.id, null);
       }

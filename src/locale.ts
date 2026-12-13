@@ -15,6 +15,8 @@ const messages: Record<UiLocale, Record<string, string>> = {
     path_required: "path is required.",
     agent_busy_by: "Agent is busy with {name}. Wait for the turn to finish.",
     agent_busy: "A reply is already in progress. Wait for it to finish.",
+    cursor_still_working:
+      "Cursor is still running the previous task. Wait for it to finish before sending another message.",
     invalid_payload: "Invalid payload",
     text_or_file: "Send text and/or a file.",
     download_failed: "Download failed",
@@ -76,6 +78,8 @@ const messages: Record<UiLocale, Record<string, string>> = {
     path_required: "Parâmetro path é obrigatório.",
     agent_busy_by: "Agente ocupado por {name}. Aguarde terminar.",
     agent_busy: "Já existe uma resposta em andamento. Aguarde terminar.",
+    cursor_still_working:
+      "O Cursor ainda está executando a tarefa anterior. Aguarde terminar antes de enviar outra mensagem.",
     invalid_payload: "Payload inválido",
     text_or_file: "Envie texto e/ou arquivo.",
     download_failed: "Falha no download",

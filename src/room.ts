@@ -60,6 +60,9 @@ type Subscriber = {
 type RoomRuntime = {
   busy: boolean;
   busyBy: { clientId: string; displayName: string } | null;
+  /** Cursor itself still executing a released/background task. */
+  cursorWorking: boolean;
+  cursorWorkingReason: string | null;
   streamingMessageId: string | null;
   pendingDecision: PendingDecision | null;
   decisionClaimed: boolean;
@@ -81,6 +84,8 @@ function runtime(roomId: string): RoomRuntime {
     room = {
       busy: false,
       busyBy: null,
+      cursorWorking: false,
+      cursorWorkingReason: null,
       streamingMessageId: null,
       pendingDecision: null,
       decisionClaimed: false,
@@ -124,11 +129,15 @@ export function roomBusySnapshot(): Array<{
   id: string;
   busy: boolean;
   busyBy: { clientId: string; displayName: string } | null;
+  cursorWorking: boolean;
+  cursorWorkingReason: string | null;
 }> {
   return [...runtimes.entries()].map(([id, room]) => ({
     id,
     busy: room.busy,
     busyBy: room.busyBy,
+    cursorWorking: room.cursorWorking,
+    cursorWorkingReason: room.cursorWorkingReason,
   }));
 }
 
@@ -159,10 +168,50 @@ export function setRoomBusy(
   );
   broadcast(roomId, {
     type: "busy",
-    data: { busy: room.busy, by: room.busyBy },
+    data: {
+      busy: room.busy,
+      by: room.busyBy,
+      cursorWorking: room.cursorWorking,
+      cursorWorkingReason: room.cursorWorkingReason,
+    },
     at: Date.now(),
   });
   emitRoomsStatus();
+}
+
+/**
+ * Separate from `busy` (the bridge observing a turn): Cursor itself is
+ * still executing a released/background task, so a new prompt would
+ * interrupt it. Cleared only when the window is confirmed idle.
+ */
+export function setCursorWorking(roomId: string, reason: string | null): void {
+  const room = runtime(roomId);
+  const working = Boolean(reason);
+  if (room.cursorWorking === working && room.cursorWorkingReason === reason) return;
+  room.cursorWorking = working;
+  room.cursorWorkingReason = reason;
+  console.log(
+    `[room] room=${roomId} cursorWorking=${working} reason=${reason ?? "-"}`,
+  );
+  broadcast(roomId, {
+    type: "busy",
+    data: {
+      busy: room.busy,
+      by: room.busyBy,
+      cursorWorking: working,
+      cursorWorkingReason: reason,
+    },
+    at: Date.now(),
+  });
+  emitRoomsStatus();
+}
+
+export function isCursorWorking(roomId: string): boolean {
+  return Boolean(runtimes.get(roomId)?.cursorWorking);
+}
+
+export function getCursorWorkingReason(roomId: string): string | null {
+  return runtimes.get(roomId)?.cursorWorkingReason ?? null;
 }
 
 export function setStreamingMessageId(roomId: string, id: string | null): void {
@@ -413,6 +462,8 @@ export async function buildSnapshot(roomId: string): Promise<{
   members: PresenceMember[];
   busy: boolean;
   busyBy: { clientId: string; displayName: string } | null;
+  cursorWorking: boolean;
+  cursorWorkingReason: string | null;
   streamingMessageId: string | null;
   pendingDecision: PendingDecision | null;
   rtcPeers: RtcPeer[];
@@ -428,6 +479,8 @@ export async function buildSnapshot(roomId: string): Promise<{
     members: presenceList(),
     busy: room.busy,
     busyBy: room.busyBy,
+    cursorWorking: room.cursorWorking,
+    cursorWorkingReason: room.cursorWorkingReason,
     streamingMessageId: room.streamingMessageId,
     pendingDecision: room.pendingDecision,
     rtcPeers: listRtcPeers(),

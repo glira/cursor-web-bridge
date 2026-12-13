@@ -407,6 +407,35 @@ button.danger {
   color: #f5c16c;
 }
 
+.console-answer-wrap {
+  margin-top: 6px;
+}
+
+.console-answer-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted, #8b98a9);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 4px;
+}
+
+.console-answer {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0b0f16;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: #e6edf3;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 .console-body {
   margin: 6px 0 8px;
   padding: 10px 12px;

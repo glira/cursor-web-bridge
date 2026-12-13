@@ -28,6 +28,8 @@ const activityBody = document.getElementById("agent-activity-body");
 const turnClock = document.getElementById("turn-clock");
 const consolePanel = document.getElementById("console-panel");
 const consoleBody = document.getElementById("console-body");
+const consoleAnswerWrap = document.getElementById("console-answer-wrap");
+const consoleAnswer = document.getElementById("console-answer");
 const consoleToggle = document.getElementById("console-toggle");
 const consoleBadge = document.getElementById("console-badge");
 const consoleDlLog = document.getElementById("console-download-log");
@@ -457,17 +459,32 @@ function appendConsoleChunk(data) {
   if (!messageId || !data.text || !consolePanel || !consoleBody) return;
   if (consoleMessageId !== messageId) {
     consoleBody.textContent = "";
+    if (consoleAnswer) consoleAnswer.textContent = "";
     syncConsolePanel(messageId, { capturing: true });
   }
   consolePanel.hidden = false;
+  if (data.kind === "assistant" || data.kind === "assistant-replace") {
+    // Canonical reply block, mirroring the chat bubble and final-answer.txt:
+    // assistant appends grow it; assistant-replace rewrites it wholesale so
+    // superseded partials never read as part of the final answer. The
+    // timeline body below keeps only a marker for the replacement event.
+    if (consoleAnswerWrap) consoleAnswerWrap.hidden = false;
+    if (consoleAnswer) {
+      consoleAnswer.textContent =
+        data.kind === "assistant-replace"
+          ? data.text
+          : consoleAnswer.textContent + data.text;
+      consoleAnswer.scrollTop = consoleAnswer.scrollHeight;
+    }
+    if (data.kind === "assistant-replace") {
+      consoleBody.textContent += `\n[assistant-replace] ${new Date().toISOString()}\n`;
+    }
+    syncConsoleButtons(messageId);
+    return;
+  }
   const atBottom =
     consoleBody.scrollHeight - consoleBody.scrollTop - consoleBody.clientHeight < 40;
-  consoleBody.textContent +=
-    data.kind === "assistant"
-      ? data.text
-      : data.text.endsWith("\n")
-        ? data.text
-        : `${data.text}\n`;
+  consoleBody.textContent += data.text.endsWith("\n") ? data.text : `${data.text}\n`;
   if (consoleBody.textContent.length > 300_000) {
     consoleBody.textContent = consoleBody.textContent.slice(-200_000);
   }
@@ -480,6 +497,8 @@ function resetConsolePanel() {
   consoleCapturing = false;
   if (consolePanel) consolePanel.hidden = true;
   if (consoleBody) consoleBody.textContent = "";
+  if (consoleAnswer) consoleAnswer.textContent = "";
+  if (consoleAnswerWrap) consoleAnswerWrap.hidden = true;
   if (consoleBadge) consoleBadge.hidden = true;
 }
 

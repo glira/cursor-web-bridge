@@ -22,6 +22,7 @@ const dictionaries = {
     "console.downloadLog": "Full output (.log)",
     "console.downloadZip": "Full output (.zip)",
     "console.capturing": "capturing…",
+    "console.answerNow": "Current reply",
     "chat.composerPlaceholder":
       "Write a message… (Shift+Enter for a new line). Typing is mirrored live in the room.",
     "chat.attach": "Attach",
@@ -131,6 +132,7 @@ const dictionaries = {
     "console.downloadLog": "Saída completa (.log)",
     "console.downloadZip": "Saída completa (.zip)",
     "console.capturing": "capturando…",
+    "console.answerNow": "Resposta atual",
     "chat.composerPlaceholder":
       "Escreva sua mensagem… (Shift+Enter para nova linha). Digitação espelhada ao vivo na sala.",
     "chat.attach": "Anexar",

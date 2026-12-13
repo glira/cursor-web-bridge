@@ -26,11 +26,31 @@ import type { ConsoleChunk, ConsoleRecorderLike } from "./types.js";
  * One recorder per assistant message appends to
  * data/rooms/<roomId>/console/<messageId>.log (fsynced ~1s) so the output
  * survives a bridge crash, and builds a downloadable zip bundle
- * (console.log + manifest.json + terminals/ + transcript.jsonl).
- * The manifest declares coverage and gaps instead of failing silently.
+ * (final-answer.txt + console.log + manifest.json + terminals/ +
+ * transcript.jsonl). The .log is an append-only event timeline (audit);
+ * final-answer.txt is the canonical reply text after assistant-replace
+ * rewrites, matching the chat bubble. The manifest declares coverage
+ * (which sources were actually observed) and gaps instead of failing
+ * silently.
  */
 
 export type ConsoleGap = { start: number; end: number; kind: string };
+
+/**
+ * Honest coverage declaration: which sources were actually observed during
+ * the turn, instead of claiming integral capture the bridge cannot prove.
+ * `tool_stdout_dom` only covers text scraped from DOM tool cards; Cursor
+ * agent Shell stdout is not exposed there in full.
+ */
+export type ConsoleCoverage = {
+  assistant_final: { status: "observed" | "not_observed"; bytes: number };
+  assistant_replacements: number;
+  activity: "observed" | "not_observed";
+  terminal_files: "observed" | "not_observed";
+  agent_transcript: "observed" | "not_observed";
+  tool_stdout_dom: "observed" | "not_observed";
+  tail_reason: string;
+};
 
 export type ConsoleManifest = {
   roomId: string;
@@ -48,6 +68,7 @@ export type ConsoleManifest = {
   truncated: boolean;
   terminals: Array<{ path: string; bytes: number }>;
   transcript: string | null;
+  coverage?: ConsoleCoverage;
   bundleError?: string;
   updatedAt: number;
 };
@@ -87,6 +108,39 @@ function transcriptCopyFor(roomId: string, messageId: string): string {
   return join(consoleDirFor(roomId), `${messageId}.transcript.jsonl`);
 }
 
+function finalAnswerPathFor(roomId: string, messageId: string): string {
+  return join(consoleDirFor(roomId), `${messageId}.final-answer.txt`);
+}
+
+function hasSourcePrefix(sources: Record<string, number>, prefix: string): boolean {
+  return Object.keys(sources).some((k) => k.startsWith(prefix) && (sources[k] || 0) > 0);
+}
+
+export function buildCoverage(input: {
+  finalBytes: number;
+  replacements: number;
+  sources: Record<string, number>;
+  terminalFiles: number;
+  transcript: string | null;
+  reason: string;
+}): ConsoleCoverage {
+  return {
+    assistant_final: {
+      status: input.finalBytes > 0 ? "observed" : "not_observed",
+      bytes: input.finalBytes,
+    },
+    assistant_replacements: input.replacements,
+    activity: (input.sources["activity"] || 0) > 0 ? "observed" : "not_observed",
+    terminal_files:
+      input.terminalFiles > 0 || hasSourcePrefix(input.sources, "terminal:")
+        ? "observed"
+        : "not_observed",
+    agent_transcript: input.transcript ? "observed" : "not_observed",
+    tool_stdout_dom: hasSourcePrefix(input.sources, "dom:") ? "observed" : "not_observed",
+    tail_reason: input.reason,
+  };
+}
+
 export class ConsoleRecorder implements ConsoleRecorderLike {
   readonly roomId: string;
   readonly messageId: string;
@@ -106,6 +160,9 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
   private terminalOffsets = new Map<string, number>();
   private touchedTerminals = new Map<string, number>();
   private transcriptSource: string | null = null;
+  private finalAnswer = "";
+  private assistantReplacements = 0;
+  private lastFinalWriteAt = 0;
 
   constructor(opts: { roomId: string; messageId: string; folder: string; startedAt: number }) {
     this.roomId = opts.roomId;
@@ -116,6 +173,11 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     const logPath = logPathFor(this.roomId, this.messageId);
     this.bytes = existsSync(logPath) ? statSync(logPath).size : 0;
     this.fd = openSync(logPath, "a");
+    try {
+      this.finalAnswer = readFileSync(finalAnswerPathFor(this.roomId, this.messageId), "utf8");
+    } catch {
+      // no prior canonical answer file for this message
+    }
     this.snapshotTerminalOffsets();
     this.append(
       "session",
@@ -156,12 +218,46 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
   append(kind: string, text: string): void {
     if (this.finalClosed || !text) return;
     if (kind === "assistant") {
-      // Token stream: keep it raw/readable, no per-chunk header.
+      // Token stream: raw in the timeline (no per-chunk header) AND appended
+      // to the canonical final answer, like the chat bubble.
+      this.finalAnswer += text;
       this.writePayload(kind, text);
+      this.flushFinalAnswer(false);
+      return;
+    }
+    if (kind === "assistant-replace") {
+      // Cursor rewrote the reply: the replacement text IS the whole answer
+      // so far, not an append. The timeline keeps it as a distinct audit
+      // event; the canonical final-answer file is replaced wholesale.
+      this.finalAnswer = text;
+      this.assistantReplacements += 1;
+      const body = text.endsWith("\n") ? text : `${text}\n`;
+      this.writePayload(kind, `\n[${new Date().toISOString()}] [assistant-replace]\n${body}`);
+      this.flushFinalAnswer(true);
       return;
     }
     const body = text.endsWith("\n") ? text : `${text}\n`;
     this.writePayload(kind, `\n[${new Date().toISOString()}] [${kind}]\n${body}`);
+  }
+
+  private flushFinalAnswer(force: boolean): void {
+    if (this.finalClosed && !force) return;
+    const now = Date.now();
+    if (!force && now - this.lastFinalWriteAt < 1000) return;
+    this.lastFinalWriteAt = now;
+    const path = finalAnswerPathFor(this.roomId, this.messageId);
+    try {
+      writeFileSync(path, this.finalAnswer, "utf8");
+      const fh = openSync(path, "r");
+      try {
+        fsyncSync(fh);
+      } catch {
+        // ignore
+      }
+      closeSync(fh);
+    } catch {
+      // advisory; the .log timeline remains the audit trail
+    }
   }
 
   noteGap(start: number, end: number, kind: string): void {
@@ -289,6 +385,14 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
       truncated: this.truncated,
       terminals: [...this.touchedTerminals.entries()].map(([path, bytes]) => ({ path, bytes })),
       transcript: this.transcriptSource,
+      coverage: buildCoverage({
+        finalBytes: Buffer.byteLength(this.finalAnswer, "utf8"),
+        replacements: this.assistantReplacements,
+        sources: this.sources,
+        terminalFiles: this.touchedTerminals.size,
+        transcript: this.transcriptSource,
+        reason: this.reason,
+      }),
       updatedAt: Date.now(),
     };
   }
@@ -353,6 +457,7 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
   }
 
   buildBundle(): string | null {
+    this.flushFinalAnswer(true);
     try {
       fsyncSync(this.fd);
     } catch {
@@ -394,6 +499,14 @@ export function buildBundleOnDisk(
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
   copyFileSync(logPath, join(staging, "console.log"));
+  const finalPath = finalAnswerPathFor(roomId, messageId);
+  if (existsSync(finalPath)) {
+    try {
+      copyFileSync(finalPath, join(staging, "final-answer.txt"));
+    } catch {
+      // canonical answer is best-effort in rebuilt bundles
+    }
+  }
   writeFileSync(join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
   const transcriptCopy = transcriptCopyFor(roomId, messageId);
@@ -503,6 +616,20 @@ export function resolveConsoleDownload(
         truncated: false,
         terminals: [],
         transcript: null,
+        coverage: buildCoverage({
+          finalBytes: (() => {
+            try {
+              return statSync(finalAnswerPathFor(roomId, messageId)).size;
+            } catch {
+              return 0;
+            }
+          })(),
+          replacements: 0,
+          sources: {},
+          terminalFiles: 0,
+          transcript: null,
+          reason: "rebuilt",
+        }),
         updatedAt: Date.now(),
       } satisfies ConsoleManifest);
     const built = buildBundleOnDisk(roomId, messageId, manifest);
@@ -530,6 +657,7 @@ export function removeConsole(roomId: string, messageId: string): void {
   rmSync(zipPathFor(roomId, messageId), { force: true });
   rmSync(manifestPathFor(roomId, messageId), { force: true });
   rmSync(transcriptCopyFor(roomId, messageId), { force: true });
+  rmSync(finalAnswerPathFor(roomId, messageId), { force: true });
   rmSync(join(dir, `${messageId}.bundle`), { recursive: true, force: true });
 }
 
@@ -578,6 +706,13 @@ export async function recoverInterruptedConsoles(): Promise<number> {
         // ignore
       }
       const bytes = statSync(logPath).size;
+      const finalPath = finalAnswerPathFor(roomId, messageId);
+      let finalBytes = 0;
+      try {
+        finalBytes = existsSync(finalPath) ? statSync(finalPath).size : 0;
+      } catch {
+        // ignore
+      }
       const sealed: ConsoleManifest = {
         ...manifest,
         reason: "interrupted",
@@ -585,6 +720,16 @@ export async function recoverInterruptedConsoles(): Promise<number> {
         capturing: false,
         finalClosed: true,
         bytes,
+        coverage:
+          manifest.coverage ??
+          buildCoverage({
+            finalBytes,
+            replacements: (manifest.sources?.["assistant-replace"] || 0) > 0 ? 1 : 0,
+            sources: manifest.sources || {},
+            terminalFiles: (manifest.terminals || []).length,
+            transcript: manifest.transcript,
+            reason: "interrupted",
+          }),
         updatedAt: Date.now(),
       };
       buildBundleOnDisk(roomId, messageId, sealed);

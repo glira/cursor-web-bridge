@@ -47,6 +47,7 @@ import {
   HISTORY_PAGE,
   loadHistoryPage,
   updateHistoryConsoleLog,
+  updateHistoryMessageText,
 } from "./history.js";
 import {
   broadcast,
@@ -605,7 +606,8 @@ app.get("/api/artifacts/download", requireAuth, async (c) => {
 
 app.get("/api/console/download", requireAuth, async (c) => {
   const messageId = (c.req.query("messageId") || "").trim();
-  const format = (c.req.query("format") || "log").trim().toLowerCase() === "zip" ? "zip" : "log";
+  const rawFormat = (c.req.query("format") || "log").trim().toLowerCase();
+  const format = rawFormat === "zip" || rawFormat === "answer" ? rawFormat : "log";
   if (!messageId) return apiError(c, "download_failed", 404);
   const room = await readyRoom(c, c.req.query("room") || GENERAL_ROOM_ID);
   if (isResponse(room)) return room;
@@ -1045,10 +1047,28 @@ app.post("/api/chat", requireAuth, async (c) => {
           void (async () => {
             let info = rec.meta();
             let tailComplete = false;
+            let tailAssistantText = assistantText;
             try {
               const tail = await tailConsoleAfterTurn({
                 target: room.cdpTitle,
                 reopenWindow: () => ensureRoomWindow(room),
+                initialAssistantText: assistantText,
+                onAssistantText: (fullText) => {
+                  tailAssistantText = fullText;
+                  rec.append("assistant-replace", fullText);
+                  broadcast(room.id, {
+                    type: "assistant_replace",
+                    data: {
+                      messageId: assistantMessageId,
+                      text: fullText,
+                      startedAt: turnStartedAt,
+                      startedBy,
+                      running: true,
+                    },
+                    at: Date.now(),
+                  });
+                  void registerFromText(fullText);
+                },
                 onWorking: () => {
                   touchRoomActivity(room.id);
                   setCursorWorking(room.id, getCursorWorkingReason(room.id) ?? "tail-working");
@@ -1067,6 +1087,54 @@ app.post("/api/chat", requireAuth, async (c) => {
                 },
               });
               tailComplete = tail.tailComplete;
+              // Reply text written after the release: prefer the live DOM
+              // text; fall back to the agent transcript when the DOM no
+              // longer shows it (virtualized list, reopened window).
+              const initialText = assistantText.trim();
+              let finalText = (tail.assistantText || "").trim() || tailAssistantText.trim();
+              if ((!finalText || finalText === initialText) && tail.reason !== "new-message") {
+                rec.captureTranscript?.();
+                const fromTranscript =
+                  rec.assistantTextFromTranscript?.(text)?.trim() || "";
+                if (fromTranscript && fromTranscript !== initialText) {
+                  finalText = fromTranscript;
+                  rec.append("assistant-replace", fromTranscript);
+                  broadcast(room.id, {
+                    type: "assistant_replace",
+                    data: {
+                      messageId: assistantMessageId,
+                      text: fromTranscript,
+                      startedAt: turnStartedAt,
+                      startedBy,
+                      running: false,
+                    },
+                    at: Date.now(),
+                  });
+                }
+              }
+              if (tail.reason === "idle" && finalText === initialText) {
+                // Cursor ended the turn without writing any new reply text.
+                const note = tApi(locale, "cursor_no_final_answer");
+                finalText = initialText ? `${initialText}\n\n_${note}_` : note;
+                rec.append("assistant-replace", finalText);
+                broadcast(room.id, {
+                  type: "assistant_replace",
+                  data: {
+                    messageId: assistantMessageId,
+                    text: finalText,
+                    startedAt: turnStartedAt,
+                    startedBy,
+                    running: false,
+                  },
+                  at: Date.now(),
+                });
+              }
+              if (finalText && finalText !== initialText) {
+                tailAssistantText = finalText;
+                await updateHistoryMessageText(room.id, assistantMessageId, finalText).catch(
+                  () => false,
+                );
+              }
               info = rec.finalizeFinal(`tail-${tail.reason}`, tail.tailComplete);
               // Reaching the tail cap is not proof Cursor finished; only a
               // confirmed idle window clears the prompt lock.

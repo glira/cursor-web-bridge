@@ -202,6 +202,24 @@ export async function updateHistoryConsoleLog(
   return true;
 }
 
+/** Replace one stored message's text (post-turn tail captured a later reply). */
+export async function updateHistoryMessageText(
+  roomId: string,
+  id: string,
+  text: string,
+): Promise<boolean> {
+  const messages = await loadAllHistory(roomId);
+  const found = messages.find((m) => m.id === id);
+  if (!found) return false;
+  found.text = text;
+  const path = historyFile(roomId);
+  await mkdir(dirname(path), { recursive: true });
+  const body = messages.map((m) => `${JSON.stringify(m)}\n`).join("");
+  await writeFile(path, body, "utf8");
+  caches.set(roomId, messages);
+  return true;
+}
+
 /** Remove one Bridge message. Does not touch the Cursor IDE chat. */
 export async function deleteHistoryMessage(
   roomId: string,

@@ -576,6 +576,69 @@ button.danger {
   white-space: pre-wrap;
 }
 
+/* Rendered markdown (finished assistant bubbles only). */
+.bubble-body.md-rendered {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bubble-body.md-rendered p { margin: 0 0 0.6em; }
+.bubble-body.md-rendered p:last-child { margin-bottom: 0; }
+.bubble-body.md-rendered h1,
+.bubble-body.md-rendered h2,
+.bubble-body.md-rendered h3,
+.bubble-body.md-rendered h4,
+.bubble-body.md-rendered h5,
+.bubble-body.md-rendered h6 { margin: 0.7em 0 0.35em; line-height: 1.25; }
+.bubble-body.md-rendered h1 { font-size: 1.3em; }
+.bubble-body.md-rendered h2 { font-size: 1.2em; }
+.bubble-body.md-rendered h3 { font-size: 1.1em; }
+.bubble-body.md-rendered ul,
+.bubble-body.md-rendered ol { margin: 0.2em 0 0.6em 1.4em; padding: 0; }
+.bubble-body.md-rendered blockquote {
+  margin: 0.2em 0 0.6em;
+  padding-left: 0.8em;
+  border-left: 3px solid rgba(127, 127, 127, 0.45);
+  opacity: 0.9;
+}
+.bubble-body.md-rendered hr { border: 0; border-top: 1px solid rgba(127, 127, 127, 0.4); margin: 0.7em 0; }
+.bubble-body.md-rendered code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92em;
+  background: rgba(127, 127, 127, 0.18);
+  padding: 0.08em 0.3em;
+  border-radius: 4px;
+}
+.bubble-body.md-rendered pre {
+  margin: 0.3em 0 0.7em;
+  padding: 0.7em 0.9em;
+  overflow-x: auto;
+  background: rgba(127, 127, 127, 0.16);
+  border-radius: 6px;
+}
+.bubble-body.md-rendered pre code { background: transparent; padding: 0; }
+.bubble-body.md-rendered table {
+  border-collapse: collapse;
+  margin: 0.3em 0 0.7em;
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+}
+.bubble-body.md-rendered th,
+.bubble-body.md-rendered td {
+  border: 1px solid rgba(127, 127, 127, 0.45);
+  padding: 0.35em 0.6em;
+  text-align: left;
+  white-space: nowrap;
+}
+.bubble-body.md-rendered th { background: rgba(127, 127, 127, 0.16); font-weight: 600; }
+
+/* Secondary console download (detailed log), smaller than the answer .md. */
+.console-dl-detail {
+  font-size: 0.82em;
+  opacity: 0.75;
+  text-decoration: underline;
+}
+
 .bubble-foot {
   display: flex;
   align-items: center;

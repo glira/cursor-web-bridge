@@ -961,7 +961,11 @@ export async function tailConsoleAfterTurn(opts: {
   reopenWindow?: () => Promise<void>;
   /** Called (throttled) while Cursor is still working after the release. */
   onWorking?: () => void;
-}): Promise<{ tailComplete: boolean; reason: string }> {
+  /** Reply text already shown when the tail started (growth baseline). */
+  initialAssistantText?: string;
+  /** Full reply text changed after the release; carries the whole text. */
+  onAssistantText?: (fullText: string) => void;
+}): Promise<{ tailComplete: boolean; reason: string; assistantText: string }> {
   const needle = opts.target || config.cursorCdpTarget;
   const recorder = opts.handlers.consoleRecorder;
   const domDiffer = createDomDiffer((kind, text) =>
@@ -975,6 +979,8 @@ export async function tailConsoleAfterTurn(opts: {
   let connectedOnce = false;
   let lastTranscriptAt = 0;
   let lastReopenAt = 0;
+  let initialHumanCount: number | null = null;
+  let reportedAssistantText = (opts.initialAssistantText || "").trim();
 
   try {
     while (Date.now() < deadline) {
@@ -1017,6 +1023,24 @@ export async function tailConsoleAfterTurn(opts: {
       } catch {
         // best-effort; terminal tail + transcript still cover the output
       }
+
+      // Reply text written after the release: track the latest assistant
+      // bubble, and stop if a new human message superseded this turn.
+      if (initialHumanCount === null) {
+        initialHumanCount = snap.humanCount;
+      } else if (snap.humanCount > initialHumanCount) {
+        return {
+          tailComplete: false,
+          reason: "new-message",
+          assistantText: reportedAssistantText,
+        };
+      }
+      const candidate =
+        snap.assistantTexts[snap.assistantTexts.length - 1]?.trim() || "";
+      if (candidate && candidate !== reportedAssistantText) {
+        reportedAssistantText = candidate;
+        opts.onAssistantText?.(candidate);
+      }
       if (Date.now() - lastTranscriptAt > 15_000) {
         lastTranscriptAt = Date.now();
         recorder?.captureTranscript?.();
@@ -1026,7 +1050,11 @@ export async function tailConsoleAfterTurn(opts: {
       if (!stillWorking) {
         if (idleSince === null) idleSince = Date.now();
         if (Date.now() - idleSince >= config.consoleTailIdleMs) {
-          return { tailComplete: connectedOnce, reason: "idle" };
+          return {
+            tailComplete: connectedOnce,
+            reason: "idle",
+            assistantText: reportedAssistantText,
+          };
         }
       } else {
         idleSince = null;
@@ -1040,6 +1068,7 @@ export async function tailConsoleAfterTurn(opts: {
     return {
       tailComplete: false,
       reason: connectedOnce ? "tail-max" : "no-window",
+      assistantText: reportedAssistantText,
     };
   } finally {
     active?.client.disconnect();

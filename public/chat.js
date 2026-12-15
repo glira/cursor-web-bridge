@@ -1,5 +1,6 @@
 import { createRoomRtc } from "./rtc.js";
 import { t, applyI18n } from "./i18n.js?v=9";
+import { renderMarkdownSafe } from "./markdown.js";
 
 applyI18n();
 
@@ -36,6 +37,7 @@ const consoleAnswerCopy = document.getElementById("console-answer-copy");
 const consoleToggle = document.getElementById("console-toggle");
 const consoleBadge = document.getElementById("console-badge");
 const consoleDlLog = document.getElementById("console-download-log");
+const consoleDlDetail = document.getElementById("console-download-detail");
 const decisionCard = document.getElementById("decision-card");
 const decisionTitle = document.getElementById("decision-title");
 const decisionPrompt = document.getElementById("decision-prompt");
@@ -408,9 +410,9 @@ function consoleDownloadHref(messageId, format) {
 }
 
 /**
- * Guaranteed per-bubble console link (.log only, opened inline as text in a
- * new tab — no forced download, no zip). Shown for running turns, finished
- * turns with a capture, and errored turns alike.
+ * Per-bubble console links: the answer (.md, main) and the detailed log
+ * (.log, secondary, smaller). Shown for running turns, finished turns with
+ * a capture, and errored turns alike.
  */
 function syncConsoleButtons(messageId) {
   if (!messageId || !bubbleById.has(messageId)) return;
@@ -420,19 +422,30 @@ function syncConsoleButtons(messageId) {
   if (!show) return;
   const box = ensureDownloadsContainer(messageId);
   if (!box) return;
-  let a = box.querySelector(`a.console-dl[data-format="log"]`);
-  if (!a) {
-    a = document.createElement("a");
-    a.className = "artifact-dl console-dl";
-    a.dataset.format = "log";
-    a.target = "_blank";
-    a.rel = "noopener";
-    const label = document.createElement("span");
-    label.textContent = t("console.downloadLog");
-    a.appendChild(label);
-    box.appendChild(a);
-  }
-  a.href = consoleDownloadHref(messageId, "log");
+  const ensureLink = (format, className, labelKey) => {
+    let el = box.querySelector(`a.console-dl[data-format="${format}"]`);
+    if (!el) {
+      el = document.createElement("a");
+      el.className = className;
+      el.dataset.format = format;
+      el.target = "_blank";
+      el.rel = "noopener";
+      const label = document.createElement("span");
+      label.textContent = t(labelKey);
+      el.appendChild(label);
+      box.appendChild(el);
+    }
+    el.href = consoleDownloadHref(messageId, format);
+    return el;
+  };
+  const answerLink = ensureLink("answer", "artifact-dl console-dl", "console.downloadAnswer");
+  const logLink = ensureLink(
+    "log",
+    "console-dl console-dl-detail",
+    "console.downloadLogDetail",
+  );
+  // Answer first (primary), detailed log right after it (secondary).
+  box.insertBefore(answerLink, logLink);
   // Drop legacy per-bubble zip links created by older builds.
   box.querySelector(`a.console-dl[data-format="zip"]`)?.remove();
   let badge = box.querySelector(".console-capturing");
@@ -449,7 +462,8 @@ function syncConsoleButtons(messageId) {
 function syncConsolePanel(messageId, logMeta) {
   if (messageId) consoleMessageId = messageId;
   if (!consoleMessageId || !consolePanel) return;
-  if (consoleDlLog) consoleDlLog.href = consoleDownloadHref(consoleMessageId, "log");
+  if (consoleDlLog) consoleDlLog.href = consoleDownloadHref(consoleMessageId, "answer");
+  if (consoleDlDetail) consoleDlDetail.href = consoleDownloadHref(consoleMessageId, "log");
   consoleCapturing = Boolean(logMeta?.capturing);
   if (consoleBadge) {
     consoleBadge.hidden = !consoleCapturing;
@@ -566,6 +580,17 @@ function appendSystem(text) {
   return el;
 }
 
+/** Render markdown into a finished assistant bubble (streaming stays plain). */
+function renderFinalBubble(messageId) {
+  const meta = messageMeta.get(messageId);
+  if (!meta || meta.role !== "assistant" || meta.running) return;
+  const el = bubbleById.get(messageId);
+  const body = el?.querySelector(".bubble-body");
+  if (!body || !meta.text) return;
+  body.innerHTML = renderMarkdownSafe(meta.text);
+  body.classList.add("md-rendered");
+}
+
 function ensureBubble(message, opts = {}) {
   let el = bubbleById.get(message.id);
   if (el) {
@@ -582,6 +607,7 @@ function ensureBubble(message, opts = {}) {
     }
     syncDeleteControl(message.id);
     if (message.role === "assistant") syncConsoleButtons(message.id);
+    if (message.role === "assistant" && !message.running) renderFinalBubble(message.id);
     return el;
   }
 
@@ -658,6 +684,7 @@ function ensureBubble(message, opts = {}) {
     for (const p of message.artifactPaths) addDownloadButton(message.id, p);
   }
   if (message.role === "assistant") syncConsoleButtons(message.id);
+  if (message.role === "assistant" && !message.running) renderFinalBubble(message.id);
 
   if (!opts.skipScroll) scrollToBottomIfPinned();
   return el;
@@ -1119,6 +1146,7 @@ function connectEvents() {
         });
         updateBubbleMeta(data.message.id);
         ensureBubble(data.message);
+        renderFinalBubble(data.message.id);
         if (Array.isArray(data.message.artifactPaths)) {
           for (const p of data.message.artifactPaths) addDownloadButton(data.message.id, p);
         }
@@ -1168,8 +1196,10 @@ function connectEvents() {
       const meta = messageMeta.get(data.messageId);
       if (meta) {
         meta.consoleLog = data.consoleLog;
+        meta.running = false;
         messageMeta.set(data.messageId, meta);
       }
+      renderFinalBubble(data.messageId);
       syncConsoleButtons(data.messageId);
       syncConsolePanel(data.messageId, data.consoleLog);
     } catch {
@@ -1345,7 +1375,9 @@ function fallbackCopy(text) {
 
 async function copyBubbleText(messageId, btn) {
   const el = bubbleById.get(messageId);
-  const text = el?.querySelector(".bubble-body")?.textContent || "";
+  // Copy the original markdown, not the rendered bubble HTML.
+  const text =
+    messageMeta.get(messageId)?.text || el?.querySelector(".bubble-body")?.textContent || "";
   if (!text) return;
   try {
     if (navigator.clipboard?.writeText) {

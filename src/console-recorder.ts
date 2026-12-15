@@ -363,6 +363,58 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
     return this.transcriptSource;
   }
 
+  /**
+   * Assistant text blocks of THIS turn read back from the copied transcript:
+   * everything after the user row matching the prompt hint (or the last user
+   * row), until the next user row or turn_ended. Fallback for when the DOM
+   * no longer shows the reply (virtualized list, window reopened).
+   */
+  assistantTextFromTranscript(promptHint?: string): string | null {
+    const copyPath = transcriptCopyFor(this.roomId, this.messageId);
+    const path = existsSync(copyPath) ? copyPath : this.transcriptSource;
+    if (!path) return null;
+    let rows: Array<Record<string, unknown>>;
+    try {
+      rows = readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line) => line.trim())
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+    const rowText = (row: Record<string, unknown>): string => {
+      const content = (row.message as { content?: unknown })?.content;
+      if (!Array.isArray(content)) return "";
+      return content
+        .map((c) => {
+          const block = c as { type?: string; text?: string };
+          return block.type === "text" && typeof block.text === "string" ? block.text : "";
+        })
+        .filter(Boolean)
+        .join("\n\n");
+    };
+    const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
+    const hint = promptHint ? normalize(promptHint).slice(0, 80) : "";
+    let start = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].role !== "user") continue;
+      if (hint && !normalize(rowText(rows[i])).includes(hint)) continue;
+      start = i;
+      break;
+    }
+    if (start < 0) return null;
+    const texts: string[] = [];
+    for (let i = start + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.role === "user") break;
+      if (row.type === "turn_ended") break;
+      const text = rowText(row).trim();
+      if (text) texts.push(text);
+    }
+    const joined = texts.join("\n\n").trim();
+    return joined || null;
+  }
+
   private manifest(): ConsoleManifest {
     return {
       roomId: this.roomId,
@@ -496,7 +548,7 @@ export type ConsoleDownload = {
 export function resolveConsoleDownload(
   roomId: string,
   messageId: string,
-  format: "log" | "zip",
+  format: "log" | "zip" | "answer",
 ): ConsoleDownload | null {
   if (!isSafeConsoleId(roomId) || !isSafeConsoleId(messageId)) return null;
   const logPath = logPathFor(roomId, messageId);
@@ -508,6 +560,24 @@ export function resolveConsoleDownload(
     inline: true,
   };
   if (format === "log") return logDownload;
+  if (format === "answer") {
+    // Only what Cursor displayed as its reply (canonical final-answer.txt),
+    // as a .md file to forward elsewhere — no status/activity/terminal noise.
+    const answerPath = finalAnswerPathFor(roomId, messageId);
+    try {
+      if (existsSync(answerPath) && statSync(answerPath).size > 0) {
+        return {
+          path: answerPath,
+          downloadName: `${messageId}-resposta.md`,
+          contentType: "text/markdown; charset=utf-8",
+          inline: false,
+        };
+      }
+    } catch {
+      // fall through to the detailed log
+    }
+    return logDownload;
+  }
   // Legacy zip (compat with URLs/artifacts from older builds): served only
   // when a bundle built back then still exists on disk. New captures do not
   // generate zips; missing bundles fall back to the inline log.

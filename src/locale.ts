@@ -17,6 +17,7 @@ const messages: Record<UiLocale, Record<string, string>> = {
     agent_busy: "A reply is already in progress. Wait for it to finish.",
     cursor_still_working:
       "Cursor is still running the previous task. Wait for it to finish before sending another message.",
+    cursor_no_final_answer: "Cursor ended the turn without a final reply.",
     invalid_payload: "Invalid payload",
     text_or_file: "Send text and/or a file.",
     download_failed: "Download failed",
@@ -80,6 +81,7 @@ const messages: Record<UiLocale, Record<string, string>> = {
     agent_busy: "Já existe uma resposta em andamento. Aguarde terminar.",
     cursor_still_working:
       "O Cursor ainda está executando a tarefa anterior. Aguarde terminar antes de enviar outra mensagem.",
+    cursor_no_final_answer: "O Cursor encerrou o turno sem resposta final.",
     invalid_payload: "Payload inválido",
     text_or_file: "Envie texto e/ou arquivo.",
     download_failed: "Falha no download",

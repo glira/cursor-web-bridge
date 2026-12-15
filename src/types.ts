@@ -24,6 +24,8 @@ export type ConsoleRecorderLike = {
   pollTerminals?: () => ConsoleChunk[];
   /** Copies the agent transcript if one changed during the turn. */
   captureTranscript?: () => string | null;
+  /** Assistant text blocks of this turn read back from the agent transcript. */
+  assistantTextFromTranscript?: (promptHint?: string) => string | null;
 };
 
 export type StreamHandlers = {

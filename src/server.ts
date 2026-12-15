@@ -210,6 +210,23 @@ app.get("/api/me", async (c) => {
     room && room.status === "ready" && !(config.geralDisabled && room.id === GENERAL_ROOM_ID)
       ? room
       : null;
+  // Self-heal a stale cursorWorking flag: if the flag is set (but not for a
+  // pending decision) and the window is actually idle, clear it. Without
+  // this, a flag set by a since-finished background task could stick
+  // forever because the disabled send button prevented any new submit
+  // from triggering the chat guard's re-inspection.
+  if (
+    active &&
+    config.backend === "cdp" &&
+    isCursorWorking(active.id) &&
+    getCursorWorkingReason(active.id) !== "decision"
+  ) {
+    const inspected = await inspectCursorWindow(active.cdpTitle).catch(() => null);
+    if (inspected?.state === "idle") {
+      setCursorWorking(active.id, null);
+      console.log(`[chat] clear stale cursorWorking room=${active.id} via /api/me`);
+    }
+  }
   const rooms = user ? await listRooms() : [];
   const publish = Boolean(
     account && config.publishEnabled && config.publishUsers.includes(account.username),

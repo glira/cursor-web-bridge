@@ -792,7 +792,10 @@ function updateBusyLabel() {
 
 function setCursorWorkingState(working) {
   cursorWorking = Boolean(working);
-  sendBtn.disabled = roomBusy || cursorWorking;
+  // Send stays enabled while Cursor works: the server re-inspects the
+  // window on submit and either rejects (409) or clears a stale flag.
+  // Disabling here deadlocked the UI once the flag got stuck.
+  sendBtn.disabled = roomBusy;
   clearHistoryBtn.disabled = roomBusy || cursorWorking;
   updateBusyLabel();
 }
@@ -800,7 +803,7 @@ function setCursorWorkingState(working) {
 function setBusy(busy, by, reason = "") {
   roomBusy = Boolean(busy);
   busyByCurrent = by || null;
-  sendBtn.disabled = roomBusy || cursorWorking;
+  sendBtn.disabled = roomBusy;
   clearHistoryBtn.disabled = roomBusy || cursorWorking;
   if (releaseBtn) releaseBtn.hidden = !roomBusy;
   console.debug(
@@ -1889,7 +1892,9 @@ if (releaseBtn) {
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (roomBusy || cursorWorking) {
+  // cursorWorking is only a hint: let the submit through so the server can
+  // re-inspect the window (it 409s if still busy, clears the flag if idle).
+  if (roomBusy) {
     console.warn(`[ui] submit blocked: roomBusy=${roomBusy} cursorWorking=${cursorWorking}`);
     return;
   }

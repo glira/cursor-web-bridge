@@ -181,7 +181,7 @@ export function renderMarkdownSafe(md) {
       const tbody = rows
         .map((r) => `<tr>${r.map((c) => `<td>${inlineFormat(c)}</td>`).join("")}</tr>`)
         .join("");
-      out.push(`<table>${thead}<tbody>${tbody}</tbody></table>`);
+      out.push(`<div class="table-wrap"><table>${thead}<tbody>${tbody}</tbody></table></div>`);
       continue;
     }
 

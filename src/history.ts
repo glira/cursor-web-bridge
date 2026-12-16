@@ -1,5 +1,6 @@
-import { appendFile, mkdir, open, readFile, rename, stat, truncate, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { config } from "./config.js";
 
 export const HISTORY_PAGE = 40;
@@ -18,6 +19,70 @@ export type ConsoleLogMeta = {
   capturing: boolean;
 };
 
+export type RunState =
+  | "enviando"
+  | "recebida"
+  | "em_execucao"
+  | "recebendo_resposta"
+  | "finalizando"
+  | "concluida"
+  | "falha"
+  | "interrompida"
+  | "aguardando_reconciliacao";
+
+export const RUN_FINAL_STATES: RunState[] = ["concluida", "falha", "interrompida", "aguardando_reconciliacao"];
+
+export type RunFileEvidence = {
+  path: string;
+  name: string;
+  /** criado/modificado vêm de ferramenta real (edit); mencionado = só citado no texto. */
+  action: "criado" | "modificado" | "mencionado";
+  confirmed: boolean;
+  size: number | null;
+  mtimeMs: number | null;
+  tool?: string;
+  at: number;
+};
+
+export type RunStep = {
+  kind: "test" | "commit" | "push" | "deploy" | "shell" | "tool";
+  /** All stages detected in a compound shell command (kind = primary). */
+  stages?: Array<RunStep["kind"]>;
+  label: string;
+  command?: string;
+  tool?: string;
+  callId?: string;
+  status: string;
+  startedAt: number;
+  finishedAt?: number;
+  exitCode?: number | null;
+};
+
+/** Per-turn execution record (SDK run lifecycle + evidence). */
+export type RunRecord = {
+  agentId?: string;
+  runId?: string;
+  state: RunState;
+  states: Array<{ state: RunState; at: number }>;
+  sentAt: number;
+  firstTokenAt?: number;
+  lastEventAt?: number;
+  completedAt?: number;
+  /** Chars streamed from the agent. */
+  chars: number;
+  /** Number of text blocks/chunks streamed. */
+  blocks: number;
+  /** Chars of the canonical final result (SDK run.wait() / stored text). */
+  finalChars?: number;
+  /** Chars read back from disk after persisting. */
+  diskChars?: number;
+  integrity: "ok" | "mismatch" | "pending" | "unknown";
+  files: RunFileEvidence[];
+  steps: RunStep[];
+  resultKind?: string;
+  error?: string;
+};
+
 export type HistoryMessage = {
   id: string;
   role: "user" | "assistant" | "system";
@@ -31,7 +96,101 @@ export type HistoryMessage = {
   status?: string;
   artifactPaths?: string[];
   consoleLog?: ConsoleLogMeta;
+  run?: RunRecord;
 };
+
+/** Progressive snapshot of an in-flight run: data/rooms/<room>/runs/<id>.json */
+export type RunProgressFile = {
+  id: string;
+  roomId: string;
+  role: "assistant";
+  text: string;
+  createdAt: number;
+  startedBy?: string;
+  run: RunRecord;
+};
+
+export function runsDir(roomId: string): string {
+  return join(config.dataDir, "rooms", roomId, "runs");
+}
+
+export function runFileFor(roomId: string, messageId: string): string {
+  return join(runsDir(roomId), `${basename(messageId)}.json`);
+}
+
+export function newRunRecord(sentAt: number): RunRecord {
+  return {
+    state: "enviando",
+    states: [{ state: "enviando", at: sentAt }],
+    sentAt,
+    chars: 0,
+    blocks: 0,
+    integrity: "pending",
+    files: [],
+    steps: [],
+  };
+}
+
+const RUN_LOCKED_STATES: RunState[] = ["concluida", "falha", "interrompida"];
+
+export function setRunState(run: RunRecord, state: RunState, at = Date.now()): void {
+  run.lastEventAt = at;
+  if (run.state === state) return;
+  // Terminal states are locked; aguardando_reconciliacao may still resolve
+  // to a final state (CDP tail). Everything else is driven by real events.
+  if (RUN_LOCKED_STATES.includes(run.state)) return;
+  if (run.state === "aguardando_reconciliacao" && state !== "aguardando_reconciliacao" &&
+      !RUN_LOCKED_STATES.includes(state)) return;
+  run.state = state;
+  run.states.push({ state, at });
+}
+
+const runSaveChains = new Map<string, Promise<void>>();
+
+/** Atomic write (unique tmp + rename), serialized per run file. */
+export function saveRunProgress(
+  roomId: string,
+  progress: Omit<RunProgressFile, "roomId">,
+): Promise<void> {
+  const path = runFileFor(roomId, progress.id);
+  const prev = runSaveChains.get(path) ?? Promise.resolve();
+  const next = prev.then(async () => {
+    const dir = runsDir(roomId);
+    await mkdir(dir, { recursive: true });
+    const tmp = `${path}.tmp-${randomUUID()}`;
+    await writeFile(tmp, JSON.stringify({ ...progress, roomId }), "utf8");
+    await rename(tmp, path);
+  });
+  // Keep the chain alive after failures without unhandled rejections.
+  runSaveChains.set(path, next.catch(() => undefined));
+  return next;
+}
+
+export async function loadRunProgress(roomId: string, messageId: string): Promise<RunProgressFile | null> {
+  try {
+    const parsed = JSON.parse(await readFile(runFileFor(roomId, messageId), "utf8")) as RunProgressFile;
+    if (parsed && typeof parsed.id === "string" && typeof parsed.text === "string" && parsed.run) return parsed;
+  } catch {
+    // no progress file
+  }
+  return null;
+}
+
+export async function listRunProgress(roomId: string): Promise<RunProgressFile[]> {
+  let names: string[];
+  try {
+    names = await readdir(runsDir(roomId));
+  } catch {
+    return [];
+  }
+  const out: RunProgressFile[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const loaded = await loadRunProgress(roomId, name.slice(0, -".json".length));
+    if (loaded) out.push(loaded);
+  }
+  return out.sort((a, b) => a.createdAt - b.createdAt);
+}
 
 export type HistoryPage = {
   messages: HistoryMessage[];
@@ -92,6 +251,29 @@ async function loadAllHistory(roomId: string): Promise<HistoryMessage[]> {
   }
 }
 
+async function rewriteHistoryFile(roomId: string, messages: HistoryMessage[]): Promise<void> {
+  const path = historyFile(roomId);
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  await writeFile(tmp, messages.map((m) => `${JSON.stringify(m)}\n`).join(""), "utf8");
+  await rename(tmp, path);
+  caches.set(roomId, messages);
+}
+
+/**
+ * The runs/<id>.json file is the canonical RunRecord store (written
+ * atomically and serialized). Join it onto page messages so history.jsonl
+ * never needs a full rewrite just for run metadata. Falls back to any run
+ * embedded in the history line itself.
+ */
+async function attachRunsFromDisk(roomId: string, messages: HistoryMessage[]): Promise<void> {
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    const progress = await loadRunProgress(roomId, m.id);
+    if (progress) m.run = progress.run;
+  }
+}
+
 export async function loadHistoryPage(
   roomId: string,
   opts: {
@@ -107,15 +289,19 @@ export async function loadHistoryPage(
     const index = all.findIndex((message) => message.id === beforeId);
     if (index < 0) return { error: "unknown_before" };
     const start = Math.max(0, index - limit);
+    const slice = all.slice(start, index);
+    await attachRunsFromDisk(roomId, slice);
     return {
-      messages: all.slice(start, index),
+      messages: slice,
       hasMore: start > 0,
     };
   }
 
   const start = Math.max(0, all.length - limit);
+  const slice = all.slice(start);
+  await attachRunsFromDisk(roomId, slice);
   return {
-    messages: all.slice(start),
+    messages: slice,
     hasMore: start > 0,
   };
 }
@@ -182,6 +368,14 @@ export async function clearHistory(roomId: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, "", "utf8");
   caches.set(roomId, []);
+  try {
+    const names = await readdir(runsDir(roomId));
+    await Promise.all(
+      names.filter((n) => n.endsWith(".json")).map((n) => rm(join(runsDir(roomId), n), { force: true })),
+    );
+  } catch {
+    // no runs dir yet
+  }
 }
 
 /** Patch the consoleLog pointer of one stored message (post-turn tail end). */
@@ -194,11 +388,7 @@ export async function updateHistoryConsoleLog(
   const found = messages.find((m) => m.id === id);
   if (!found) return false;
   found.consoleLog = meta;
-  const path = historyFile(roomId);
-  await mkdir(dirname(path), { recursive: true });
-  const body = messages.map((m) => `${JSON.stringify(m)}\n`).join("");
-  await writeFile(path, body, "utf8");
-  caches.set(roomId, messages);
+  await rewriteHistoryFile(roomId, messages);
   return true;
 }
 
@@ -212,12 +402,85 @@ export async function updateHistoryMessageText(
   const found = messages.find((m) => m.id === id);
   if (!found) return false;
   found.text = text;
-  const path = historyFile(roomId);
-  await mkdir(dirname(path), { recursive: true });
-  const body = messages.map((m) => `${JSON.stringify(m)}\n`).join("");
-  await writeFile(path, body, "utf8");
-  caches.set(roomId, messages);
+  await rewriteHistoryFile(roomId, messages);
   return true;
+}
+
+/** Patch the run record (and optionally text) of one stored message. */
+export async function updateHistoryRun(
+  roomId: string,
+  id: string,
+  run: RunRecord,
+  text?: string,
+): Promise<boolean> {
+  const messages = await loadAllHistory(roomId);
+  const found = messages.find((m) => m.id === id);
+  if (!found) return false;
+  found.run = run;
+  if (typeof text === "string") found.text = text;
+  await rewriteHistoryFile(roomId, messages);
+  return true;
+}
+
+/**
+ * Boot reconciliation: a progress file without a final state means the
+ * process died mid-turn. Move it to awaiting-reconciliation and put the
+ * partial reply into history (once). Returns how many were reconciled.
+ */
+export async function reconcileInterruptedRunsForRoom(roomId: string): Promise<number> {
+  const progress = await listRunProgress(roomId);
+  if (!progress.length) return 0;
+  const messages = await loadAllHistory(roomId);
+  const known = new Set(messages.map((m) => m.id));
+  let count = 0;
+  for (const item of progress) {
+    if (RUN_FINAL_STATES.includes(item.run.state)) continue;
+    const run = item.run;
+    setRunState(run, "aguardando_reconciliacao");
+    run.completedAt = run.lastEventAt ?? run.sentAt;
+    run.integrity = "unknown";
+    run.finalChars = item.text.length;
+    const message: HistoryMessage = {
+      id: item.id,
+      role: "assistant",
+      text: item.text,
+      createdAt: item.createdAt,
+      completedAt: run.completedAt,
+      durationMs: Math.max(0, run.completedAt - item.createdAt),
+      startedBy: item.startedBy,
+      status: "aguardando_reconciliacao",
+      run,
+    };
+    const existing = messages.find((m) => m.id === item.id);
+    if (existing) {
+      // Never downgrade a finished message, never replace its canonical
+      // text with the (often longer, preamble-carrying) stream text. The
+      // runfile store is joined onto the stub at read time, so just make
+      // the file agree with the finished record and move on.
+      const existingRun = existing.run;
+      if (existingRun && RUN_FINAL_STATES.includes(existingRun.state)) {
+        await saveRunProgress(roomId, { ...item, text: existing.text, run: existingRun }).catch(
+          () => undefined,
+        );
+        continue;
+      }
+      await saveRunProgress(roomId, { ...item, text: existing.text, run }).catch(() => undefined);
+      continue;
+    }
+    if (!item.text && !run.files.length && !run.steps.length) {
+      // Turn died before producing anything: do not resurrect an empty bubble.
+      await saveRunProgress(roomId, { ...item, text: item.text, run }).catch(() => undefined);
+      continue;
+    }
+    await appendHistory(roomId, message);
+    known.add(item.id);
+    count++;
+    console.log(
+      `[run] reconciled room=${roomId} messageId=${item.id} runId=${run.runId ?? "-"} chars=${item.text.length}`,
+    );
+    await saveRunProgress(roomId, { ...item, text: item.text, run }).catch(() => undefined);
+  }
+  return count;
 }
 
 /** Remove one Bridge message. Does not touch the Cursor IDE chat. */
@@ -229,10 +492,7 @@ export async function deleteHistoryMessage(
   const index = messages.findIndex((m) => m.id === id);
   if (index < 0) return { ok: false };
   const [message] = messages.splice(index, 1);
-  const path = historyFile(roomId);
-  await mkdir(dirname(path), { recursive: true });
-  const body = messages.map((m) => `${JSON.stringify(m)}\n`).join("");
-  await writeFile(path, body, "utf8");
-  caches.set(roomId, messages);
+  await rm(runFileFor(roomId, id), { force: true }).catch(() => undefined);
+  await rewriteHistoryFile(roomId, messages);
   return { ok: true, message };
 }

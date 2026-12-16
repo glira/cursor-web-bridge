@@ -250,8 +250,22 @@ export async function runChatTurn(opts: {
     entry.run = run;
     console.log(`[agent] room=${roomId} run started agentId=${entry.agent.agentId} runId=${run.id}`);
     opts.handlers.onStatus(`sdk run=${run.id}`);
+    opts.handlers.onRunInfo?.({
+      phase: "recebida",
+      agentId: entry.agent.agentId,
+      runId: run.id,
+    });
 
+    let sawStreamEvent = false;
     for await (const event of run.stream()) {
+      if (!sawStreamEvent) {
+        sawStreamEvent = true;
+        opts.handlers.onRunInfo?.({
+          phase: "em_execucao",
+          agentId: entry.agent.agentId,
+          runId: run.id,
+        });
+      }
       if (event.type === "assistant") {
         for (const block of event.message.content) {
           if (block.type === "text" && block.text) {
@@ -269,6 +283,22 @@ export async function runChatTurn(opts: {
       if (event.type === "tool_call") {
         const status = event.status || "running";
         opts.handlers.onActivity?.([`${event.name} (${status})`]);
+        // Structured evidence for the server (file edits, shell steps).
+        // Real payload: {name, status, call_id, args, result:{status,value}}.
+        const raw = event as unknown as Record<string, unknown>;
+        opts.handlers.onToolEvent?.({
+          name: String(raw.name ?? event.name ?? "tool"),
+          status: String(raw.status ?? status),
+          callId:
+            typeof raw.call_id === "string"
+              ? raw.call_id
+              : typeof raw.callId === "string"
+                ? raw.callId
+                : undefined,
+          args: raw.args,
+          result: raw.result,
+          at: Date.now(),
+        });
         // Full event (args/result when present) goes to the console capture,
         // not just the short "name (status)" activity line.
         opts.handlers.onConsoleChunk?.({
@@ -325,6 +355,11 @@ export async function runChatTurn(opts: {
     }
 
     opts.handlers.onActivity?.([]);
+    opts.handlers.onRunInfo?.({
+      phase: "finalizando",
+      agentId: entry.agent.agentId,
+      runId: run.id,
+    });
 
     const result = await run.wait();
     const finalText = result.result?.trim() ? result.result.trim() : undefined;

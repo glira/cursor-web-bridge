@@ -338,6 +338,114 @@ function buildMetaText(meta) {
   return "";
 }
 
+const RUN_STATE_LABELS = {
+  enviando: "Enviando ao Cursor",
+  recebida: "Recebida pelo Cursor",
+  em_execucao: "Em execução",
+  recebendo_resposta: "Recebendo resposta",
+  finalizando: "Finalizando resposta",
+  concluida: "Concluída",
+  falha: "Falha",
+  interrompida: "Interrompida",
+  aguardando_reconciliacao: "Aguardando reconciliação",
+};
+
+function formatDateTime(ts) {
+  if (!ts || !Number.isFinite(ts)) return "";
+  return new Date(ts).toLocaleString(undefined, {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function buildRunPanelText(run) {
+  if (!run) return "";
+  const lines = [];
+  lines.push(`Execução: ${run.runId || "—"}`);
+  if (run.agentId) lines.push(`Agente: ${run.agentId}`);
+  lines.push(`Estado: ${RUN_STATE_LABELS[run.state] || run.state || "—"}`);
+  if (Array.isArray(run.states) && run.states.length) {
+    lines.push(
+      `Linha do tempo: ${run.states
+        .map((s) => `${RUN_STATE_LABELS[s.state] || s.state} ${formatDateTime(s.at)}`)
+        .join(" → ")}`,
+    );
+  }
+  if (run.sentAt) lines.push(`Envio: ${formatDateTime(run.sentAt)}`);
+  if (run.firstTokenAt) lines.push(`Primeira resposta: ${formatDateTime(run.firstTokenAt)}`);
+  if (run.lastEventAt) lines.push(`Última atualização: ${formatDateTime(run.lastEventAt)}`);
+  if (run.completedAt) lines.push(`Conclusão: ${formatDateTime(run.completedAt)}`);
+  if (run.sentAt && run.completedAt) {
+    lines.push(`Duração total: ${formatDuration(run.completedAt - run.sentAt)}`);
+  }
+  const charParts = [];
+  if (run.chars != null) charParts.push(`stream ${Number(run.chars).toLocaleString()}`);
+  if (run.finalChars != null) charParts.push(`final ${Number(run.finalChars).toLocaleString()}`);
+  if (run.diskChars != null) charParts.push(`disco ${Number(run.diskChars).toLocaleString()}`);
+  if (charParts.length) lines.push(`Caracteres: ${charParts.join(" · ")}`);
+  if (run.blocks != null) lines.push(`Blocos recebidos: ${run.blocks}`);
+  const integrityLabel =
+    run.integrity === "ok"
+      ? "OK (resultado final confere com o disco)"
+      : run.integrity === "mismatch"
+        ? "Divergência entre o texto transmitido e o resultado final/disco"
+        : run.integrity === "pending"
+          ? "Pendente"
+          : "Desconhecida";
+  lines.push(`Integridade: ${integrityLabel}`);
+  if (run.resultKind) lines.push(`Tipo de retorno: ${run.resultKind}`);
+  if (run.error) lines.push(`Erro: ${run.error}`);
+  if (Array.isArray(run.files) && run.files.length) {
+    lines.push("Arquivos:");
+    for (const f of run.files) {
+      const size = f.size != null ? ` · ${f.size} bytes` : "";
+      lines.push(`- ${f.name} (${f.action}${f.confirmed ? ", confirmado" : ", não confirmado"})${size}`);
+    }
+  }
+  if (Array.isArray(run.steps) && run.steps.length) {
+    lines.push("Etapas:");
+    for (const s of run.steps) {
+      const end = s.finishedAt ? formatDuration(s.finishedAt - s.startedAt) : "";
+      const cmd = s.command ? ` — ${s.command.length > 160 ? `${s.command.slice(0, 160)}…` : s.command}` : "";
+      const stageSuffix = Array.isArray(s.stages) && s.stages.length ? ` [${s.stages.join("+")}]` : "";
+      lines.push(
+        `- ${s.label}${stageSuffix}: ${s.status}${end ? ` (${end})` : ""}${s.exitCode != null ? ` exit=${s.exitCode}` : ""}${cmd}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+function syncRunPanel(messageId) {
+  const el = bubbleById.get(messageId);
+  const run = messageMeta.get(messageId)?.run;
+  if (!el || !run) return;
+  let panel = el.querySelector("details.run-panel");
+  if (!panel) {
+    panel = document.createElement("details");
+    panel.className = "run-panel";
+    const summary = document.createElement("summary");
+    summary.className = "run-panel-summary";
+    const body = document.createElement("pre");
+    body.className = "run-panel-body";
+    panel.appendChild(summary);
+    panel.appendChild(body);
+    const foot = el.querySelector(".bubble-foot");
+    if (foot) el.insertBefore(panel, foot);
+    else el.appendChild(panel);
+  }
+  const summary = panel.querySelector(".run-panel-summary");
+  const mark = run.integrity === "ok" ? " ✓ íntegra" : run.integrity === "mismatch" ? " ⚠ divergente" : "";
+  if (summary) {
+    summary.textContent = `Detalhes da execução · ${RUN_STATE_LABELS[run.state] || run.state || ""}${mark}`;
+  }
+  const body = panel.querySelector(".run-panel-body");
+  if (body) body.textContent = buildRunPanelText(run);
+}
+
 function updateBubbleMeta(messageId) {
   const el = bubbleById.get(messageId);
   if (!el) return;
@@ -404,6 +512,8 @@ function addDownloadButton(messageId, path, kind = "file") {
 /** @type {string | null} */
 let consoleMessageId = null;
 let consoleCapturing = false;
+/** Raw markdown per message for the answer dialog (copy source). */
+const consoleAnswerRawById = new Map();
 
 function consoleDownloadHref(messageId, format) {
   return `/api/console/download?messageId=${encodeURIComponent(messageId)}&format=${format}&${roomQuery()}`;
@@ -476,7 +586,11 @@ function appendConsoleChunk(data) {
   if (!messageId || !data.text || !consolePanel || !consoleBody) return;
   if (consoleMessageId !== messageId) {
     consoleBody.textContent = "";
-    if (consoleAnswerBody) consoleAnswerBody.textContent = "";
+    consoleAnswerRawById.delete(messageId);
+    if (consoleAnswerBody) {
+      consoleAnswerBody.textContent = "";
+      consoleAnswerBody.classList.remove("md-rendered");
+    }
     syncConsolePanel(messageId, { capturing: true });
   }
   consolePanel.hidden = false;
@@ -485,12 +599,16 @@ function appendConsoleChunk(data) {
     // It lives only inside the reply dialog (opened on demand) so the panel
     // stays compact: assistant appends grow it; assistant-replace rewrites
     // it wholesale. The timeline body keeps only a marker for the event.
+    // Streaming stays plain text; markdown rendering happens at turn end.
     if (consoleAnswerOpen) consoleAnswerOpen.hidden = false;
     if (consoleAnswerBody) {
-      consoleAnswerBody.textContent =
-        data.kind === "assistant-replace"
-          ? data.text
-          : consoleAnswerBody.textContent + data.text;
+      consoleAnswerBody.classList.remove("md-rendered");
+      if (data.kind === "assistant-replace") {
+        consoleAnswerRawById.set(messageId, data.text);
+      } else {
+        consoleAnswerRawById.set(messageId, (consoleAnswerRawById.get(messageId) || "") + data.text);
+      }
+      consoleAnswerBody.textContent = consoleAnswerRawById.get(messageId) || "";
       consoleAnswerBody.scrollTop = consoleAnswerBody.scrollHeight;
     }
     if (data.kind === "assistant-replace") {
@@ -509,12 +627,32 @@ function appendConsoleChunk(data) {
   syncConsoleButtons(messageId);
 }
 
+/** Render the finished reply as markdown inside the answer dialog. */
+function renderConsoleAnswerMarkdown(messageId) {
+  if (!consoleAnswerBody || !messageId) return;
+  const meta = messageMeta.get(messageId);
+  if (meta?.running) return;
+  if (consoleMessageId && consoleMessageId !== messageId) return;
+  const raw =
+    consoleMessageId === messageId
+      ? consoleAnswerRawById.get(messageId) || meta?.text || ""
+      : meta?.text || "";
+  if (!raw) return;
+  if (consoleMessageId === messageId) consoleAnswerRawById.set(messageId, raw);
+  consoleAnswerBody.innerHTML = renderMarkdownSafe(raw);
+  consoleAnswerBody.classList.add("md-rendered");
+}
+
 function resetConsolePanel() {
   consoleMessageId = null;
   consoleCapturing = false;
+  consoleAnswerRawById.clear();
   if (consolePanel) consolePanel.hidden = true;
   if (consoleBody) consoleBody.textContent = "";
-  if (consoleAnswerBody) consoleAnswerBody.textContent = "";
+  if (consoleAnswerBody) {
+    consoleAnswerBody.textContent = "";
+    consoleAnswerBody.classList.remove("md-rendered");
+  }
   if (consoleAnswerOpen) consoleAnswerOpen.hidden = true;
   if (consoleAnswerDialog?.open) consoleAnswerDialog.close();
   if (consoleBadge) consoleBadge.hidden = true;
@@ -537,7 +675,12 @@ consoleAnswerClose?.addEventListener("click", () => {
 /** @type {ReturnType<typeof setTimeout> | null} */
 let consoleCopyResetTimer = null;
 consoleAnswerCopy?.addEventListener("click", async () => {
-  const text = consoleAnswerBody?.textContent || "";
+  // Raw markdown, not the rendered dialog text.
+  const text =
+    (consoleMessageId ? consoleAnswerRawById.get(consoleMessageId) : "") ||
+    messageMeta.get(consoleMessageId)?.text ||
+    consoleAnswerBody?.textContent ||
+    "";
   if (!text) return;
   let ok = false;
   try {
@@ -597,6 +740,18 @@ function ensureBubble(message, opts = {}) {
     if (message.text != null) {
       const body = el.querySelector(".bubble-body");
       if (body && message.replaceText) body.textContent = message.text;
+      else if (
+        body &&
+        message.running &&
+        message.text.length > (body.textContent || "").length
+      ) {
+        body.textContent = message.text;
+        const meta = messageMeta.get(message.id);
+        if (meta) {
+          meta.text = message.text;
+          messageMeta.set(message.id, meta);
+        }
+      }
     }
     if (message.consoleLog) {
       const meta = messageMeta.get(message.id);
@@ -604,6 +759,14 @@ function ensureBubble(message, opts = {}) {
         meta.consoleLog = message.consoleLog;
         messageMeta.set(message.id, meta);
       }
+    }
+    if (message.run) {
+      const meta = messageMeta.get(message.id);
+      if (meta) {
+        meta.run = message.run;
+        messageMeta.set(message.id, meta);
+      }
+      syncRunPanel(message.id);
     }
     syncDeleteControl(message.id);
     if (message.role === "assistant") syncConsoleButtons(message.id);
@@ -677,6 +840,7 @@ function ensureBubble(message, opts = {}) {
     running: Boolean(message.running),
     text: message.text || "",
     consoleLog: message.consoleLog,
+    run: message.run,
   });
   updateBubbleMeta(message.id);
 
@@ -684,6 +848,7 @@ function ensureBubble(message, opts = {}) {
     for (const p of message.artifactPaths) addDownloadButton(message.id, p);
   }
   if (message.role === "assistant") syncConsoleButtons(message.id);
+  if (message.role === "assistant") syncRunPanel(message.id);
   if (message.role === "assistant" && !message.running) renderFinalBubble(message.id);
 
   if (!opts.skipScroll) scrollToBottomIfPinned();
@@ -999,15 +1164,20 @@ function applySnapshot(snapshot) {
   rtc.handleEvent("snapshot", snapshot);
 
   if (snapshot.busy && snapshot.streamingMessageId) {
+    // Resume the in-flight bubble from the progressive snapshot: partial
+    // text already saved server-side, no duplication with the token stream.
+    const active = snapshot.activeRun;
     ensureBubble({
       id: snapshot.streamingMessageId,
       role: "assistant",
-      text: "",
+      text: active?.text || "",
       running: true,
-      createdAt: Date.now(),
-      startedBy: snapshot.busyBy?.displayName,
+      createdAt: active?.createdAt || Date.now(),
+      startedBy: active?.startedBy || snapshot.busyBy?.displayName,
+      run: active?.run,
     }, { skipScroll: true });
-    startTurnClock(Date.now());
+    if (active?.run) syncRunPanel(snapshot.streamingMessageId);
+    startTurnClock(active?.createdAt || Date.now());
   }
 
   if (page.length === 0) {
@@ -1131,6 +1301,20 @@ function connectEvents() {
     }
   });
 
+  es.addEventListener("run_update", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (!data?.messageId || !data.run) return;
+      const meta = messageMeta.get(data.messageId) || { role: "assistant" };
+      meta.run = data.run;
+      messageMeta.set(data.messageId, meta);
+      syncRunPanel(data.messageId);
+      updateBubbleMeta(data.messageId);
+    } catch {
+      /* ignore */
+    }
+  });
+
   es.addEventListener("assistant_done", (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -1146,10 +1330,13 @@ function connectEvents() {
           running: false,
           text: data.message.text || "",
           consoleLog: data.message.consoleLog,
+          run: data.message.run,
         });
         updateBubbleMeta(data.message.id);
         ensureBubble(data.message);
+        syncRunPanel(data.message.id);
         renderFinalBubble(data.message.id);
+        renderConsoleAnswerMarkdown(data.message.id);
         if (Array.isArray(data.message.artifactPaths)) {
           for (const p of data.message.artifactPaths) addDownloadButton(data.message.id, p);
         }
@@ -1203,6 +1390,7 @@ function connectEvents() {
         messageMeta.set(data.messageId, meta);
       }
       renderFinalBubble(data.messageId);
+      renderConsoleAnswerMarkdown(data.messageId);
       syncConsoleButtons(data.messageId);
       syncConsolePanel(data.messageId, data.consoleLog);
     } catch {

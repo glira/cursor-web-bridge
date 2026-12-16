@@ -2,8 +2,8 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { readFile } from "node:fs/promises";
-import { basename, join, relative } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { config } from "./config.js";
 import {
@@ -51,10 +51,19 @@ import {
   clearHistory,
   deleteHistoryMessage,
   HISTORY_PAGE,
+  historyFile,
   loadHistoryPage,
+  newRunRecord,
+  reconcileInterruptedRunsForRoom,
+  saveRunProgress,
+  setRunState,
   updateHistoryConsoleLog,
   updateHistoryMessageText,
+  type RunRecord,
+  type RunState,
+  type RunStep,
 } from "./history.js";
+import type { ToolEventInfo } from "./types.js";
 import {
   broadcast,
   buildSnapshot,
@@ -127,6 +136,123 @@ async function readyRoom(c: Parameters<typeof apiError>[0], roomId: string): Pro
   }
   if (room.status !== "ready") return apiError(c, "room_not_ready", 409);
   return room;
+}
+
+/** Deep-search a small SDK payload for the first string under any of `keys`. */
+function findStringIn(value: unknown, keys: string[], depth = 0): string | undefined {
+  if (value == null || depth > 4) return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findStringIn(item, keys, depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const key of keys) {
+      if (typeof obj[key] === "string" && obj[key]) return obj[key] as string;
+    }
+    for (const v of Object.values(obj)) {
+      const hit = findStringIn(v, keys, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+function findNumberIn(value: unknown, keys: string[], depth = 0): number | undefined {
+  if (value == null || depth > 4) return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findNumberIn(item, keys, depth + 1);
+      if (hit != null) return hit;
+    }
+    return undefined;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const key of keys) {
+      if (typeof obj[key] === "number" && Number.isFinite(obj[key])) return obj[key] as number;
+    }
+    for (const v of Object.values(obj)) {
+      const hit = findNumberIn(v, keys, depth + 1);
+      if (hit != null) return hit;
+    }
+  }
+  return undefined;
+}
+
+const STEP_LABELS: Record<RunStep["kind"], string> = {
+  test: "Testes",
+  commit: "Commit",
+  push: "Push",
+  deploy: "Deploy",
+  shell: "Shell",
+  tool: "Ferramenta",
+};
+
+const TEST_SEGMENT_RE =
+  /\b(npm|pnpm|yarn|bun)\b[^|;&\n]*\btest\b|\bjest\b|\bvitest\b|playwright\s+test|\bpytest\b|go\s+test|cargo\s+test|make\s+test|\btypecheck\b|tsc\s+--noEmit/;
+
+/** Classify one shell command into git/test stages (compound commands yield several). */
+export function classifyShellCommand(command: string): Array<RunStep["kind"]> {
+  const kinds: Array<RunStep["kind"]> = [];
+  const pushKind = (k: RunStep["kind"]) => {
+    if (!kinds.includes(k)) kinds.push(k);
+  };
+  for (const rawSeg of command.split(/&&|;|\n/)) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    if (/\bgit\s+push\b/.test(seg)) pushKind("push");
+    else if (/\bgit\s+commit\b/.test(seg)) pushKind("commit");
+    else if (/\bfly\s+deploy\b|\bvercel\s+deploy\b|\brailway\s+up\b|\bdocker\s+push\b|\bkubectl\s+apply\b/.test(seg))
+      pushKind("deploy");
+    else if (TEST_SEGMENT_RE.test(seg)) pushKind("test");
+  }
+  return kinds;
+}
+
+/** Length of the stored text for one message, read back from history.jsonl. */
+async function diskTextLength(roomId: string, messageId: string): Promise<number | undefined> {
+  try {
+    const raw = await readFile(historyFile(roomId), "utf8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as { id?: string; text?: string };
+        if (parsed.id === messageId) return parsed.text?.length;
+      } catch {
+        // skip bad line
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function redactCommand(command: string): string {
+  return command
+    .slice(0, 200)
+    .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi, "$1=***");
+}
+
+function primaryStepKind(kinds: Array<RunStep["kind"]>): RunStep["kind"] {
+  for (const k of ["push", "commit", "deploy", "test"] as const) {
+    if (kinds.includes(k)) return k;
+  }
+  return "shell";
+}
+
+function mapFinalRunState(backend: string, status: string, endReason: string): RunState {
+  if (backend === "cdp" && ["shell-background", "released", "timeout", "stall", "empty"].includes(endReason)) {
+    return "aguardando_reconciliacao";
+  }
+  const s = (status || "").toLowerCase();
+  if (s === "failed" || s === "error" || s === "falha") return "falha";
+  if (s === "cancelled" || s === "canceled" || s === "interrupted" || s === "aborted") return "interrompida";
+  return "concluida";
 }
 
 function capacityBody(error: unknown): { error: string; capacity?: Capacity } | null {
@@ -858,16 +984,19 @@ app.post("/api/chat", requireAuth, async (c) => {
       const chunks = consoleBuffer;
       consoleBuffer = [];
       for (const chunk of chunks) {
-        broadcast(room.id, {
-          type: "console_chunk",
-          data: {
-            messageId: assistantMessageId,
-            kind: chunk.kind,
-            text: chunk.text.slice(0, 8000),
+        // Never truncate: split long chunks into <=8000-char SSE pieces.
+        for (let i = 0; i < chunk.text.length; i += 8000) {
+          broadcast(room.id, {
+            type: "console_chunk",
+            data: {
+              messageId: assistantMessageId,
+              kind: chunk.kind,
+              text: chunk.text.slice(i, i + 8000),
+              at: Date.now(),
+            },
             at: Date.now(),
-          },
-          at: Date.now(),
-        });
+          });
+        }
       }
     };
     const broadcastConsoleChunk = (kind: string, text: string) => {
@@ -879,6 +1008,199 @@ app.post("/api/chat", requireAuth, async (c) => {
       if (!text) return;
       recorder?.append(kind, text);
       broadcastConsoleChunk(kind, text);
+    };
+
+    // --- Per-turn run record (states from real events, progressive save) ---
+    const runRecord: RunRecord = newRunRecord(turnStartedAt);
+    let runSaveTimer: NodeJS.Timeout | null = null;
+    const persistRunNow = (): Promise<void> =>
+      saveRunProgress(room.id, {
+        id: assistantMessageId,
+        role: "assistant",
+        text: assistantText,
+        createdAt: turnStartedAt,
+        startedBy,
+        run: runRecord,
+      }).catch((err) => {
+        console.error(`[run] progress save failed messageId=${assistantMessageId}`, err);
+      });
+    const scheduleRunSave = () => {
+      if (runSaveTimer) return;
+      runSaveTimer = setTimeout(() => {
+        runSaveTimer = null;
+        void persistRunNow();
+      }, 1000);
+      runSaveTimer.unref?.();
+    };
+    const broadcastRun = () => {
+      broadcast(room.id, {
+        type: "run_update",
+        data: {
+          messageId: assistantMessageId,
+          // Snapshot copy: the record mutates during the turn.
+          run: JSON.parse(JSON.stringify(runRecord)) as RunRecord,
+        },
+        at: Date.now(),
+      });
+    };
+    const applyRunState = (state: RunState) => {
+      setRunState(runRecord, state);
+      broadcastRun();
+      scheduleRunSave();
+    };
+    const touchExpected = () => {
+      runRecord.lastEventAt = Date.now();
+      scheduleRunSave();
+    };
+
+    const toolCallSteps = new Map<string, RunStep[]>();
+    let toolChain: Promise<void> = Promise.resolve();
+    const editExistedBefore = new Map<string, boolean>();
+    const handleToolEvent = async (evt: ToolEventInfo) => {
+      const now = evt.at || Date.now();
+      runRecord.lastEventAt = now;
+      if (runRecord.state === "enviando" || runRecord.state === "recebida") {
+        setRunState(runRecord, "em_execucao");
+      }
+      const name = evt.name || "tool";
+      const lname = name.toLowerCase();
+      const isTerminal = evt.status === "running" || evt.status === "started" || evt.status === "in_progress";
+      const resultStatus = (findStringIn(evt.result, ["status"]) || "").toLowerCase();
+      const isSuccess =
+        ["completed", "success", "done", "finished"].includes(evt.status) || resultStatus === "success";
+      const args = evt.args;
+      const command = findStringIn(args, ["command", "cmd", "script"]);
+      const pathArg = findStringIn(args, ["path", "filePath", "file_path", "filepath", "target"]);
+
+      // File evidence: real edit tools only, confirmed by stat afterwards.
+      if (pathArg && /(edit|create|write|patch|delete|rename|move|mkdir)/.test(lname)) {
+        const abs = isAbsolute(pathArg) ? pathArg : resolve(room.folder, pathArg);
+        const key = evt.callId || abs;
+        if (isTerminal && !editExistedBefore.has(key)) {
+          try {
+            await stat(abs);
+            editExistedBefore.set(key, true);
+          } catch {
+            editExistedBefore.set(key, false);
+          }
+        }
+        if (!isTerminal && isSuccess) {
+          let confirmed = false;
+          let size: number | null = null;
+          let mtimeMs: number | null = null;
+          try {
+            const st = await stat(abs);
+            confirmed = true;
+            size = st.size;
+            mtimeMs = st.mtimeMs;
+          } catch {
+            confirmed = false;
+          }
+          const resultText = (() => {
+            try {
+              return JSON.stringify(evt.result ?? "");
+            } catch {
+              return "";
+            }
+          })();
+          const created = editExistedBefore.get(key) === false || resultText.includes("--- /dev/null");
+          const prior = runRecord.files.find((f) => f.path === abs);
+          const entry = {
+            path: abs,
+            name: basename(abs),
+            action: (created ? "criado" : "modificado") as "criado" | "modificado",
+            confirmed,
+            size,
+            mtimeMs,
+            tool: name,
+            at: now,
+          };
+          if (prior) Object.assign(prior, entry);
+          else runRecord.files.push(entry);
+        }
+      }
+
+      // Shell steps: one step per classified stage of the command.
+      if (command && /(shell|terminal|exec|command)/.test(lname)) {
+        const key = evt.callId || `shell-${now}`;
+        if (isTerminal) {
+          if (!toolCallSteps.has(key)) {
+            const kinds = classifyShellCommand(command);
+            const primary = primaryStepKind(kinds);
+            const steps: RunStep[] = [
+              {
+                kind: primary,
+                label: STEP_LABELS[primary],
+                stages: kinds.length > 1 ? kinds : undefined,
+                command: redactCommand(command),
+                tool: name,
+                callId: key,
+                status: evt.status,
+                startedAt: now,
+              },
+            ];
+            for (const s of steps) runRecord.steps.push(s);
+            toolCallSteps.set(key, steps as RunStep[]);
+          }
+        } else {
+          const exitCode = findNumberIn(evt.result, ["exitCode", "exit_code"]);
+          let steps = toolCallSteps.get(key);
+          if (!steps) {
+            const kinds = classifyShellCommand(command);
+            const primary = primaryStepKind(kinds);
+            steps = [
+              {
+                kind: primary,
+                label: STEP_LABELS[primary],
+                stages: kinds.length > 1 ? kinds : undefined,
+                command: redactCommand(command),
+                tool: name,
+                callId: key,
+                status: evt.status,
+                startedAt: now,
+                finishedAt: now,
+                exitCode: exitCode ?? null,
+              },
+            ];
+            for (const s of steps) runRecord.steps.push(s);
+            toolCallSteps.set(key, steps as RunStep[]);
+          } else {
+            for (const s of steps) {
+              s.status = evt.status;
+              s.finishedAt = now;
+              s.exitCode = exitCode ?? null;
+            }
+          }
+        }
+      } else if (!/^(read|grep|glob|list|search|updateTodos|ls)/i.test(name) && !/(edit|create|write|patch)/.test(lname)) {
+        // Other mutating tools (e.g. task spawns): one step per call.
+        const key = evt.callId || `${lname}-${now}`;
+        if (isTerminal) {
+          if (!toolCallSteps.has(key)) {
+            const step: RunStep = {
+              kind: "tool",
+              label: `${STEP_LABELS.tool}: ${name}`,
+              tool: name,
+              callId: key,
+              status: evt.status,
+              startedAt: now,
+            };
+            runRecord.steps.push(step);
+            toolCallSteps.set(key, [step]);
+          }
+        } else {
+          const steps = toolCallSteps.get(key);
+          if (steps) {
+            for (const s of steps) {
+              s.status = evt.status;
+              s.finishedAt = now;
+            }
+          }
+        }
+      }
+
+      broadcastRun();
+      scheduleRunSave();
     };
 
     const registerFromText = async (chunk: string) => {
@@ -893,6 +1215,7 @@ app.post("/api/chat", requireAuth, async (c) => {
 
     try {
       touchRoomActivity(room.id);
+      void persistRunNow();
       try {
         recorder = await startRecorder({
           roomId: room.id,
@@ -928,6 +1251,14 @@ app.post("/api/chat", requireAuth, async (c) => {
         handlers: {
           onText: (chunk) => {
             assistantText += chunk;
+            runRecord.chars += chunk.length;
+            runRecord.blocks += 1;
+            if (!runRecord.firstTokenAt) {
+              runRecord.firstTokenAt = Date.now();
+              applyRunState("recebendo_resposta");
+            } else {
+              touchExpected();
+            }
             recordConsole("assistant", chunk);
             broadcast(room.id, {
               type: "assistant_token",
@@ -944,6 +1275,15 @@ app.post("/api/chat", requireAuth, async (c) => {
           },
           onReplace: (fullText) => {
             assistantText = fullText;
+            runRecord.chars = fullText.length;
+            runRecord.blocks += 1;
+            if (!runRecord.firstTokenAt && fullText) runRecord.firstTokenAt = Date.now();
+            if (runRecord.state === "enviando" || runRecord.state === "recebida" || runRecord.state === "em_execucao") {
+              if (fullText) applyRunState("recebendo_resposta");
+              else touchExpected();
+            } else {
+              touchExpected();
+            }
             recordConsole("assistant-replace", fullText);
             broadcast(room.id, {
               type: "assistant_replace",
@@ -967,6 +1307,11 @@ app.post("/api/chat", requireAuth, async (c) => {
             });
           },
           onActivity: (lines) => {
+            if (lines?.length && (runRecord.state === "enviando" || runRecord.state === "recebida")) {
+              applyRunState("em_execucao");
+            } else {
+              touchExpected();
+            }
             const activityKey = (lines || []).join("\n");
             if (activityKey && activityKey !== lastActivityKey) {
               lastActivityKey = activityKey;
@@ -991,6 +1336,16 @@ app.post("/api/chat", requireAuth, async (c) => {
               clearPendingDecision(room.id);
             }
           },
+          onRunInfo: (info) => {
+            if (info.agentId) runRecord.agentId = info.agentId;
+            if (info.runId) runRecord.runId = info.runId;
+            applyRunState(info.phase);
+          },
+          onToolEvent: (evt) => {
+            // Serialize: a terminal event must not overtake the "running"
+            // stat of its own call (criado vs modificado depends on it).
+            toolChain = toolChain.then(() => handleToolEvent(evt)).catch(() => undefined);
+          },
           onConsoleChunk: (chunk) => {
             recordConsole(chunk.kind, chunk.text);
           },
@@ -1006,6 +1361,7 @@ app.post("/api/chat", requireAuth, async (c) => {
       });
 
       await registerFromText(assistantText);
+      const streamedText = assistantText;
 
       // SDK mode: run.wait() result is the canonical final reply. Prefer it
       // over the streamed concatenation when it carries the full text.
@@ -1057,11 +1413,64 @@ app.post("/api/chat", requireAuth, async (c) => {
           void registerFromText(assistantText);
         }
       }
+      // --- Run finalization: state, integrity inputs, mentioned files ---
+      runRecord.agentId = result.agentId ?? runRecord.agentId;
+      runRecord.runId = result.runId ?? runRecord.runId;
+      runRecord.finalChars = assistantText.length;
+      // The SDK stream often carries a short preamble ("Generating your
+      // table…") that run.wait()'s result omits. That is not a loss: only
+      // flag mismatch when the final text is not the tail of the stream.
+      const streamedTrimmed = streamedText.trim();
+      const finalTrimmed = assistantText.trim();
+      const integrityMismatch =
+        config.backend === "sdk" &&
+        streamedTrimmed !== "" &&
+        finalTrimmed !== "" &&
+        !streamedTrimmed.endsWith(finalTrimmed);
+      const finalState = mapFinalRunState(config.backend, result.status || endReasonForLog, endReasonForLog);
+      const completedAt = Date.now();
+      runRecord.completedAt = completedAt;
+      if (integrityMismatch) {
+        setRunState(runRecord, "aguardando_reconciliacao", completedAt);
+        runRecord.integrity = "mismatch";
+      } else {
+        setRunState(runRecord, finalState, completedAt);
+        runRecord.integrity =
+          finalState === "concluida" ? "pending" : finalState === "aguardando_reconciliacao" ? "unknown" : "unknown";
+      }
+      for (const p of seenPaths) {
+        if (!runRecord.files.some((f) => f.path === p)) {
+          let confirmed = false;
+          try {
+            await stat(p);
+            confirmed = true;
+          } catch {
+            confirmed = false;
+          }
+          runRecord.files.push({
+            path: p,
+            name: basename(p),
+            action: "mencionado",
+            confirmed,
+            size: null,
+            mtimeMs: null,
+            at: completedAt,
+          });
+        }
+      }
+      {
+        const parts: string[] = [];
+        if (runRecord.files.some((f) => f.action !== "mencionado")) parts.push("arquivos");
+        if (runRecord.steps.some((s) => s.kind === "shell" || s.kind === "tool")) parts.push("comandos");
+        if (runRecord.steps.some((s) => s.kind === "push" || s.kind === "commit")) parts.push("git");
+        if (/```/.test(assistantText)) parts.push("codigo");
+        runRecord.resultKind = parts.length ? parts.join("+") : "texto";
+      }
+
       const consoleLog = recorder
         ? recorder.finalizeTurn(endReasonForLog, needsConsoleTail)
         : undefined;
 
-      const completedAt = Date.now();
       const artifactPaths = [...seenPaths];
       const assistantMessage = {
         id: assistantMessageId,
@@ -1073,16 +1482,43 @@ app.post("/api/chat", requireAuth, async (c) => {
         startedBy,
         status: result.status || "finished",
         artifactPaths,
+        run: runRecord,
         ...(consoleLog ? { consoleLog } : {}),
       };
+      let historyOk = false;
       try {
         await appendHistory(room.id, assistantMessage);
+        historyOk = true;
       } catch (err) {
         console.error(
           `[chat] history write failed room=${room.id} messageId=${assistantMessageId}`,
           err,
         );
       }
+      if (!historyOk) {
+        // Keep the progress file non-final so boot reconciliation replays it.
+        setRunState(runRecord, "aguardando_reconciliacao");
+      } else {
+        // Integrity, third leg: read the stored line back from disk. The
+        // runfile (persisted right below) is the canonical run store, so
+        // no history rewrite is needed to publish these numbers.
+        const diskChars = await diskTextLength(room.id, assistantMessageId);
+        if (diskChars != null) {
+          runRecord.diskChars = diskChars;
+          if (diskChars !== assistantMessage.text.length) {
+            if (runRecord.state === "concluida") setRunState(runRecord, "aguardando_reconciliacao");
+            runRecord.integrity = "mismatch";
+          } else if (!integrityMismatch && runRecord.state === "concluida") {
+            runRecord.integrity = "ok";
+          }
+        }
+      }
+      if (runSaveTimer) {
+        clearTimeout(runSaveTimer);
+        runSaveTimer = null;
+      }
+      await persistRunNow();
+      broadcastRun();
       broadcast(room.id, {
         type: "assistant_done",
         data: {
@@ -1094,6 +1530,32 @@ app.post("/api/chat", requireAuth, async (c) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : tApi(locale, "unknown_error");
       const completedAt = Date.now();
+      runRecord.completedAt = completedAt;
+      runRecord.error = message;
+      runRecord.finalChars = assistantText.length;
+      runRecord.integrity = "unknown";
+      setRunState(runRecord, "falha", completedAt);
+      for (const p of seenPaths) {
+        if (!runRecord.files.some((f) => f.path === p)) {
+          let confirmed = false;
+          try {
+            await stat(p);
+            confirmed = true;
+          } catch {
+            confirmed = false;
+          }
+          runRecord.files.push({
+            path: p,
+            name: basename(p),
+            action: "mencionado",
+            confirmed,
+            size: null,
+            mtimeMs: null,
+            at: completedAt,
+          });
+        }
+      }
+      runRecord.resultKind = runRecord.files.length ? "arquivos" : "texto";
       if (assistantText.trim() || seenPaths.size > 0) {
         const consoleLog = recorder ? recorder.finalizeTurn("error", false) : undefined;
         const partial = {
@@ -1106,6 +1568,7 @@ app.post("/api/chat", requireAuth, async (c) => {
           startedBy,
           status: "error",
           artifactPaths: [...seenPaths],
+          run: runRecord,
           ...(consoleLog ? { consoleLog } : {}),
         };
         try {
@@ -1134,6 +1597,11 @@ app.post("/api/chat", requireAuth, async (c) => {
         consoleFlushTimer = null;
         flushConsoleBuffer();
       }
+      if (runSaveTimer) {
+        clearTimeout(runSaveTimer);
+        runSaveTimer = null;
+      }
+      void persistRunNow();
       if (recorder && !consoleFinalDone) {
         consoleFinalDone = true;
         const rec = recorder;
@@ -1227,9 +1695,27 @@ app.post("/api/chat", requireAuth, async (c) => {
               }
               if (finalText && finalText !== initialText) {
                 tailAssistantText = finalText;
+                runRecord.chars = finalText.length;
+                runRecord.finalChars = finalText.length;
                 await updateHistoryMessageText(room.id, assistantMessageId, finalText).catch(
                   () => false,
                 );
+                const diskLen = await diskTextLength(room.id, assistantMessageId);
+                runRecord.diskChars = diskLen ?? finalText.length;
+                if (tail.reason === "idle") {
+                  setRunState(runRecord, "concluida");
+                  runRecord.integrity = diskLen === finalText.length ? "ok" : "unknown";
+                  runRecord.completedAt = Date.now();
+                }
+                await saveRunProgress(room.id, {
+                  id: assistantMessageId,
+                  role: "assistant",
+                  text: finalText,
+                  createdAt: turnStartedAt,
+                  startedBy,
+                  run: runRecord,
+                }).catch(() => undefined);
+                broadcastRun();
               }
               info = rec.finalizeFinal(`tail-${tail.reason}`, tail.tailComplete);
               // Reaching the tail cap is not proof Cursor finished; only a
@@ -1576,6 +2062,17 @@ async function main(): Promise<void> {
   });
   if (recoveredConsoles > 0) {
     console.log(`[console] recovered ${recoveredConsoles} interrupted capture(s)`);
+  }
+  // Runs interrupted by a restart: partial reply goes to history as
+  // aguardando_reconciliacao instead of vanishing with the process.
+  try {
+    let reconciled = 0;
+    for (const room of await listRooms()) {
+      reconciled += await reconcileInterruptedRunsForRoom(room.id);
+    }
+    if (reconciled > 0) console.log(`[run] reconciled ${reconciled} interrupted run(s)`);
+  } catch (err) {
+    console.error("[run] reconciliation failed", err);
   }
   await prepareWorkspaceBase();
   if (config.backend === "cdp") {

@@ -1,6 +1,12 @@
 import { randomBytes } from "node:crypto";
 import type { ArtifactRecord } from "./artifacts.js";
-import { HISTORY_PAGE, loadHistoryPage, type HistoryMessage } from "./history.js";
+import {
+  HISTORY_PAGE,
+  loadHistoryPage,
+  loadRunProgress,
+  type HistoryMessage,
+  type RunProgressFile,
+} from "./history.js";
 import type { PendingDecision } from "./types.js";
 
 export type { PendingDecision } from "./types.js";
@@ -13,6 +19,7 @@ export type RoomEventType =
   | "assistant_token"
   | "assistant_replace"
   | "assistant_done"
+  | "run_update"
   | "console_chunk"
   | "console_updated"
   | "status"
@@ -467,11 +474,16 @@ export async function buildSnapshot(roomId: string): Promise<{
   streamingMessageId: string | null;
   pendingDecision: PendingDecision | null;
   rtcPeers: RtcPeer[];
+  /** In-flight run snapshot so a reloaded page resumes the bubble + footer. */
+  activeRun: RunProgressFile | null;
 }> {
   const room = runtime(roomId);
   const page = await loadHistoryPage(roomId, { limit: HISTORY_PAGE });
   const messages = "error" in page ? [] : page.messages;
   const historyHasMore = "error" in page ? false : page.hasMore;
+  const activeRun = room.streamingMessageId
+    ? await loadRunProgress(roomId, room.streamingMessageId)
+    : null;
   return {
     messages,
     artifacts: [],
@@ -484,6 +496,7 @@ export async function buildSnapshot(roomId: string): Promise<{
     streamingMessageId: room.streamingMessageId,
     pendingDecision: room.pendingDecision,
     rtcPeers: listRtcPeers(),
+    activeRun,
   };
 }
 

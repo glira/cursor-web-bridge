@@ -16,6 +16,23 @@ export type ConsoleChunk = {
   text: string;
 };
 
+/** One real tool invocation from the agent (SDK tool_call event). */
+export type ToolEventInfo = {
+  name: string;
+  status: string;
+  callId?: string;
+  args?: unknown;
+  result?: unknown;
+  at: number;
+};
+
+/** SDK run lifecycle markers driven by real events (never timers). */
+export type RunInfo = {
+  agentId?: string;
+  runId?: string;
+  phase: "recebida" | "em_execucao" | "finalizando";
+};
+
 /** Minimal recorder surface the CDP bridge/SDK driver need (no import cycle). */
 export type ConsoleRecorderLike = {
   append: (kind: string, text: string) => void;
@@ -39,6 +56,10 @@ export type StreamHandlers = {
   onDecision?: (decision: PendingDecision | null) => void;
   /** Raw console output (DOM tool cards, SDK events, gaps). Recorded by the server. */
   onConsoleChunk?: (chunk: ConsoleChunk) => void;
+  /** Real tool invocation (SDK). Server classifies files/steps from it. */
+  onToolEvent?: (evt: ToolEventInfo) => void;
+  /** SDK run lifecycle: received / first stream event / waiting final result. */
+  onRunInfo?: (info: RunInfo) => void;
   onConsoleGap?: (start: number, end: number, kind: string) => void;
   /** Per-turn console recorder (CDP polls terminals/DOM through it). */
   consoleRecorder?: ConsoleRecorderLike;

@@ -542,8 +542,9 @@ app.get("/api/events", requireAuth, async (c) => {
     });
 
     // Reconnect means "the user is back": bring the Cursor window up right away
-    // instead of waiting for the next message.
-    if (room.status === "ready") {
+    // instead of waiting for the next message. CDP mode only — in SDK mode
+    // there is no IDE window to manage and spawning one wastes RAM.
+    if (config.backend === "cdp" && room.status === "ready") {
       try {
         if (!(await cursorWindowOpen(room.cdpTitle))) {
           void ensureRoomWindow(room).catch((err) => {

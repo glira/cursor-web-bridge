@@ -280,6 +280,8 @@ export async function deleteWorkspace(opts: {
 }
 
 export async function ensureRoomWindow(room: RoomRecord): Promise<void> {
+  // SDK mode has no IDE window: never spawn Cursor there (RAM waste).
+  if (config.backend !== "cdp") return;
   if (room.status !== "ready") return;
   if (await cursorWindowOpen(room.cdpTitle)) return;
   console.log(`[workspace] reopening window id=${room.id}`);

@@ -106,6 +106,7 @@ import {
   ensureAllWindows,
   ensureRoomWindow,
   prepareWorkspaceBase,
+  recentCursorFileActivity,
   startIdleWindowCloser,
   type Capacity,
 } from "./workspaces.js";
@@ -336,12 +337,25 @@ app.get("/api/health", async (c) => {
     const rooms = await listRooms();
     const roomWindows = [];
     for (const room of rooms) {
+      const ready = room.status === "ready";
+      const inspected = ready
+        ? await inspectCursorWindow(room.cdpTitle).catch(() => null)
+        : null;
       roomWindows.push({
         id: room.id,
         title: room.cdpTitle,
         status: room.status,
         busy: isRoomBusy(room.id),
-        open: room.status === "ready" ? await cursorWindowOpen(room.cdpTitle) : false,
+        // Real window state + recent agent file activity, so deploys and
+        // backend switches can wait for true idleness instead of guessing
+        // from the bridge's own busy flag alone.
+        cursor: inspected
+          ? { state: inspected.state, reason: inspected.reason }
+          : { state: "unknown", reason: ready ? "inspect-failed" : "not-ready" },
+        filesRecent: ready
+          ? await recentCursorFileActivity(room.folder, 5 * 60_000).catch(() => true)
+          : true,
+        open: ready ? await cursorWindowOpen(room.cdpTitle) : false,
       });
     }
     const ok = cdp.ok && diskOk;
@@ -1021,6 +1035,28 @@ app.post("/api/chat", requireAuth, async (c) => {
         config.backend === "cdp" &&
         ["shell-background", "released", "timeout", "stall", "empty"].includes(endReasonForLog);
       recorder?.captureTranscript();
+      // CDP mode: the agent transcript holds the exact markdown Cursor
+      // displays. When it has this turn's reply, it is canonical over the
+      // DOM-serialized text (which can still lose formatting in places).
+      if (config.backend === "cdp" && recorder) {
+        const fromTranscript = recorder.assistantTextFromTranscript?.(text)?.trim() || "";
+        if (fromTranscript && fromTranscript !== assistantText.trim()) {
+          assistantText = fromTranscript;
+          recorder.append("assistant-replace", assistantText);
+          broadcast(room.id, {
+            type: "assistant_replace",
+            data: {
+              messageId: assistantMessageId,
+              text: assistantText,
+              startedAt: turnStartedAt,
+              startedBy,
+              running: false,
+            },
+            at: Date.now(),
+          });
+          void registerFromText(assistantText);
+        }
+      }
       const consoleLog = recorder
         ? recorder.finalizeTurn(endReasonForLog, needsConsoleTail)
         : undefined;

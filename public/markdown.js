@@ -24,6 +24,70 @@ function inlineFormat(escaped) {
   return s;
 }
 
+const LIST_LINE_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+
+/**
+ * Render a collected list block (already-escaped lines) with nesting by
+ * indentation and the ordered list's starting number preserved.
+ */
+function renderListBlock(blockLines) {
+  const parseLevel = (startIdx, indent) => {
+    const items = [];
+    let idx = startIdx;
+    while (idx < blockLines.length) {
+      const m = blockLines[idx].match(LIST_LINE_RE);
+      if (!m) {
+        if (items.length && blockLines[idx].trim()) {
+          items[items.length - 1].text += " " + blockLines[idx].trim();
+          idx++;
+          continue;
+        }
+        break;
+      }
+      const ind = m[1].length;
+      if (ind < indent) break;
+      if (ind > indent) {
+        const sub = parseLevel(idx, ind);
+        if (items.length) {
+          items[items.length - 1].children.push(sub.items);
+          idx = sub.next;
+          continue;
+        }
+        idx = sub.next;
+        continue;
+      }
+      const ordered = /\d/.test(m[2][0]);
+      items.push({
+        ordered,
+        num: ordered ? parseInt(m[2], 10) || 1 : null,
+        text: m[3],
+        children: [],
+      });
+      idx++;
+    }
+    return { items, next: idx };
+  };
+
+  const renderItems = (items) => {
+    if (!items.length) return "";
+    const ordered = items[0].ordered;
+    const tag = ordered ? "ol" : "ul";
+    const startAttr =
+      ordered && items[0].num && items[0].num !== 1 ? ` start="${items[0].num}"` : "";
+    const body = items
+      .map((it) => {
+        const kids = it.children.map((c) => renderItems(c)).join("");
+        return `<li>${inlineFormat(it.text.trim())}${kids}</li>`;
+      })
+      .join("");
+    return `<${tag}${startAttr}>${body}</${tag}>`;
+  };
+
+  const first = blockLines[0].match(LIST_LINE_RE);
+  const baseIndent = first ? first[1].length : 0;
+  return renderItems(parseLevel(0, baseIndent).items);
+}
+
 function splitRow(line) {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
@@ -46,9 +110,11 @@ export function renderMarkdownSafe(md) {
 
   let src = String(md).replace(/\r\n?/g, "\n");
 
-  // Fenced code blocks.
-  src = src.replace(/```([^\n]*)\n([\s\S]*?)(?:```|$)/g, (_m, _lang, code) => {
-    return `\n${stash(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`)}\n`;
+  // Fenced code blocks (language kept as a class for styling/hooks).
+  src = src.replace(/```([^\n]*)\n([\s\S]*?)(?:```|$)/g, (_m, lang, code) => {
+    const safeLang = lang.trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    const cls = safeLang ? ` class="language-${safeLang}"` : "";
+    return `\n${stash(`<pre><code${cls}>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`)}\n`;
   });
   // Inline code.
   src = src.replace(/`([^`\n]+)`/g, (_m, code) =>
@@ -130,31 +196,40 @@ export function renderMarkdownSafe(md) {
       continue;
     }
 
-    // Lists.
-    const unordered = line.match(/^\s*[-*]\s+(.*)$/);
-    const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
-    if (unordered || ordered) {
-      const tag = unordered ? "ul" : "ol";
-      const itemRe = unordered ? /^\s*[-*]\s+(.*)$/ : /^\s*\d+[.)]\s+(.*)$/;
-      const items = [];
+    // Lists (indent-aware nesting; ordered start preserved; indented
+    // continuation lines belong to the previous item).
+    if (LIST_LINE_RE.test(line)) {
+      const blockLines = [];
       while (i < lines.length) {
-        const m = lines[i].match(itemRe);
-        if (!m) break;
-        items.push(`<li>${inlineFormat(m[1].trim())}</li>`);
-        i++;
+        const l = lines[i];
+        if (LIST_LINE_RE.test(l)) {
+          blockLines.push(l);
+          i++;
+          continue;
+        }
+        if (l.trim() && /^\s{2,}\S/.test(l) && blockLines.length) {
+          blockLines.push(l);
+          i++;
+          continue;
+        }
+        break;
       }
-      out.push(`<${tag}>${items.join("")}</${tag}>`);
+      out.push(renderListBlock(blockLines));
       continue;
     }
 
-    // Paragraph: consecutive plain lines.
-    const parts = [inlineFormat(trimmed)];
-    i++;
-    while (i < lines.length && lines[i].trim() && !isBlockStart(i)) {
-      parts.push(inlineFormat(lines[i].trim()));
+    // Paragraph: soft wraps join with a space; a line ending in 2+ spaces
+    // is a hard break (<br>), like Cursor's own markdown.
+    let para = "";
+    let pendingBreak = false;
+    while (i < lines.length && lines[i].trim() && (para === "" || !isBlockStart(i))) {
+      const rawLine = lines[i];
+      const piece = inlineFormat(rawLine.trim());
+      para += (para === "" ? "" : pendingBreak ? "<br>" : " ") + piece;
+      pendingBreak = / {2,}$/.test(rawLine);
       i++;
     }
-    out.push(`<p>${parts.join("<br>")}</p>`);
+    out.push(`<p>${para}</p>`);
   }
 
   let html = out.join("\n");

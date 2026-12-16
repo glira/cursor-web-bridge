@@ -203,6 +203,142 @@ function basenameHint(cwd: string): string {
   return (parts[parts.length - 1] || "").toLowerCase();
 }
 
+/**
+ * In-page DOM -> markdown serializer for assistant bubbles. `innerText`
+ * strips the very formatting the user sees in Cursor (**bold**, code fences,
+ * ordered-list numbering), so bubbles fed from the DOM looked broken.
+ * Unknown elements degrade to their text. Evaluated inside the page; the
+ * fence marker is built from char codes to keep this TS template simple.
+ */
+const DOM_MARKDOWN_JS = `
+function __mdFence() { return String.fromCharCode(96, 96, 96); }
+function __mdInline(node) {
+  let out = '';
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) { out += child.textContent || ''; continue; }
+    if (child.nodeType !== 1) continue;
+    const tag = child.tagName.toLowerCase();
+    if (tag === 'br') { out += '  \\n'; continue; }
+    if (tag === 'strong' || tag === 'b') {
+      const inner = __mdInline(child).trim();
+      if (inner) out += '**' + inner + '**';
+      continue;
+    }
+    if (tag === 'em' || tag === 'i') {
+      const inner = __mdInline(child).trim();
+      if (inner) out += '_' + inner + '_';
+      continue;
+    }
+    if (tag === 'code') {
+      const inner = (child.innerText || child.textContent || '').replace(/\\n/g, ' ');
+      if (inner) out += String.fromCharCode(96) + inner.split(String.fromCharCode(96)).join(String.fromCharCode(92) + String.fromCharCode(96)) + String.fromCharCode(96);
+      continue;
+    }
+    if (tag === 'a') {
+      const href = child.getAttribute('href') || '';
+      const inner = __mdInline(child).trim();
+      out += /^https?:\\/\\//i.test(href) && inner ? '[' + inner + '](' + href + ')' : inner;
+      continue;
+    }
+    out += __mdInline(child);
+  }
+  return out;
+}
+function __mdCodeBlock(pre) {
+  const code = pre.querySelector('code');
+  const cls = ((code && code.className) || '') + ' ' + (pre.className || '');
+  const m = cls.match(/language-([\\w-]+)/);
+  const lang = m ? m[1] : '';
+  const text = ((code || pre).innerText || '').replace(/\\n$/, '');
+  return __mdFence() + lang + '\\n' + text + '\\n' + __mdFence();
+}
+function __mdList(list, indent) {
+  const ordered = list.tagName.toLowerCase() === 'ol';
+  let start = ordered ? (parseInt(list.getAttribute('start') || '1', 10) || 1) : 0;
+  const pad = ' '.repeat(indent);
+  const contPad = ' '.repeat(indent + 2);
+  const lines = [];
+  const items = [...list.children].filter((c) => c.tagName && c.tagName.toLowerCase() === 'li');
+  items.forEach((li, i) => {
+    const marker = ordered ? (start + i) + '. ' : '- ';
+    const nested = [];
+    let text = '';
+    for (const child of li.childNodes) {
+      if (child.nodeType === 1 && /^(ul|ol)$/i.test(child.tagName)) { nested.push(child); continue; }
+      if (child.nodeType === 3) { text += child.textContent || ''; continue; }
+      if (child.nodeType === 1) text += __mdInline(child);
+    }
+    text = text.replace(/\\s+\\n/g, '\\n').trim();
+    const bodyLines = text ? text.split('\\n') : [''];
+    lines.push(pad + marker + bodyLines[0]);
+    for (let k = 1; k < bodyLines.length; k++) lines.push(contPad + bodyLines[k]);
+    for (const n of nested) lines.push(__mdList(n, indent + 2));
+  });
+  return lines.join('\\n');
+}
+function __mdTable(table) {
+  const rows = [...table.querySelectorAll('tr')];
+  if (!rows.length) return '';
+  const cellText = (c) => __mdInline(c).replace(/\\s*\\n\\s*/g, ' ').replace(/\\|/g, '\\\\|').trim();
+  const grid = rows.map((r) => [...r.children].filter((c) => /^(th|td)$/i.test(c.tagName)).map(cellText));
+  const width = Math.max(...grid.map((r) => r.length), 1);
+  const norm = (r) => { const a = r.slice(0, width); while (a.length < width) a.push(''); return a; };
+  const head = norm(grid[0]);
+  let out = '| ' + head.join(' | ') + ' |\\n| ' + head.map(() => '---').join(' | ') + ' |';
+  for (const r of grid.slice(1)) out += '\\n| ' + norm(r).join(' | ') + ' |';
+  return out;
+}
+function __mdBlocks(node) {
+  const parts = [];
+  let buf = '';
+  const flush = () => { const t = buf.trim(); if (t) parts.push(t); buf = ''; };
+  const blockTags = /^(h[1-6]|p|pre|ul|ol|table|blockquote|hr)$/i;
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) { buf += child.textContent || ''; continue; }
+    if (child.nodeType !== 1) continue;
+    const tag = child.tagName.toLowerCase();
+    if (tag === 'br') { buf += '  \\n'; continue; }
+    if (/^h[1-6]$/.test(tag)) {
+      flush();
+      const t = __mdInline(child).trim();
+      if (t) parts.push('#'.repeat(Number(tag[1])) + ' ' + t);
+      continue;
+    }
+    if (tag === 'p') {
+      flush();
+      const t = __mdInline(child).trim();
+      if (t) parts.push(t);
+      continue;
+    }
+    if (tag === 'pre') { flush(); parts.push(__mdCodeBlock(child)); continue; }
+    if (tag === 'ul' || tag === 'ol') { flush(); parts.push(__mdList(child, 0)); continue; }
+    if (tag === 'table') { flush(); const t = __mdTable(child); if (t) parts.push(t); continue; }
+    if (tag === 'blockquote') {
+      flush();
+      const inner = __mdBlocks(child).join('\\n\\n');
+      if (inner) parts.push(inner.split('\\n').map((l) => '> ' + l).join('\\n'));
+      continue;
+    }
+    if (tag === 'hr') { flush(); parts.push('---'); continue; }
+    if (blockTags.test(tag) || child.querySelector('p,ul,ol,pre,table,h1,h2,h3,h4,h5,h6,blockquote')) {
+      flush();
+      for (const p of __mdBlocks(child)) parts.push(p);
+      continue;
+    }
+    buf += __mdInline(child);
+  }
+  flush();
+  return parts;
+}
+function domToMarkdown(root) {
+  try {
+    return __mdBlocks(root).join('\\n\\n').trim();
+  } catch (e) {
+    return (root.innerText || '').trim();
+  }
+}
+`;
+
 async function connectToWorkbench(needle = config.cursorCdpTarget): Promise<{
   client: CdpClient;
   target: CdpTarget;
@@ -221,6 +357,7 @@ async function snapshotChat(client: CdpClient): Promise<ChatSnapshot> {
   return client.evaluate<ChatSnapshot>(
     "(() => {\n" +
       DECISION_HELPERS_JS +
+      DOM_MARKDOWN_JS +
       `
     const humans = [...document.querySelectorAll('[data-message-role="human"]')];
     const assistants = [...document.querySelectorAll('[data-message-role="ai"][data-message-kind="assistant"]')];
@@ -283,7 +420,7 @@ async function snapshotChat(client: CdpClient): Promise<ChatSnapshot> {
 
     return {
       humanCount: humans.length,
-      assistantTexts: assistants.map((el) => (el.innerText || '').trim()),
+      assistantTexts: assistants.map((el) => domToMarkdown(el)),
       lastHuman: humans.length ? (humans[humans.length - 1].innerText || '').trim() : '',
       generating,
       agentRunning,
@@ -378,6 +515,7 @@ function pollTerminalsInto(
 export async function snapshotTurnDom(client: CdpClient): Promise<TurnBlock[]> {
   const blocks = await client.evaluate<TurnBlock[]>(
     `(() => {
+    ${DOM_MARKDOWN_JS}
     const humans = [...document.querySelectorAll('[data-message-role="human"]')];
     const lastHuman = humans.length ? humans[humans.length - 1] : null;
 
@@ -405,9 +543,9 @@ export async function snapshotTurnDom(client: CdpClient): Promise<TurnBlock[]> {
     const seenFirst = new Map();
     const blocks = [];
     for (const el of kept) {
-      const text = (el.innerText || '').trim();
-      if (!text) continue;
       const kind = kindOf(el);
+      const text = kind === "assistant" ? domToMarkdown(el) : (el.innerText || "").trim();
+      if (!text) continue;
       const first = text.split('\\n')[0].slice(0, 100);
       const sig = kind + '|' + first;
       const occ = seenFirst.get(sig) || 0;

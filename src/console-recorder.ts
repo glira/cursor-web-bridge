@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { config } from "./config.js";
-import { updateHistoryConsoleLog, type ConsoleLogMeta } from "./history.js";
+import { appendHistory, updateHistoryConsoleLog, type ConsoleLogMeta } from "./history.js";
 import type { ConsoleChunk, ConsoleRecorderLike } from "./types.js";
 
 /**
@@ -680,13 +680,43 @@ export async function recoverInterruptedConsoles(): Promise<number> {
       } catch {
         // ignore
       }
-      await updateHistoryConsoleLog(roomId, messageId, {
+      const pointed = await updateHistoryConsoleLog(roomId, messageId, {
         file: `${messageId}.log`,
         bytes,
         complete: false,
         reason: "interrupted",
         capturing: false,
       }).catch(() => false);
+      if (!pointed) {
+        // The turn died before its assistant bubble was saved (e.g. bridge
+        // restart mid-run in SDK mode). Recreate the bubble as interrupted
+        // with whatever partial reply the recorder captured, so the user
+        // sees the partial output instead of nothing.
+        let partialText = "";
+        try {
+          if (existsSync(finalPath)) {
+            partialText = readFileSync(finalPath, "utf8").slice(0, 200_000);
+          }
+        } catch {
+          // ignore
+        }
+        await appendHistory(roomId, {
+          id: messageId,
+          role: "assistant",
+          text: partialText,
+          createdAt: manifest.startedAt,
+          completedAt: Date.now(),
+          durationMs: Math.max(0, Date.now() - manifest.startedAt),
+          status: "interrupted",
+          consoleLog: {
+            file: `${messageId}.log`,
+            bytes,
+            complete: false,
+            reason: "interrupted",
+            capturing: false,
+          },
+        }).catch(() => undefined);
+      }
       recovered += 1;
       console.log(`[console] recovered interrupted capture room=${roomId} message=${messageId} bytes=${bytes}`);
     }

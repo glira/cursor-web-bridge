@@ -19,6 +19,21 @@ function optional(name: string): string | undefined {
   return value || undefined;
 }
 
+/** Parse "id=value,id=value" into SDK model parameter selections. */
+function parseModelParams(raw?: string): Array<{ id: string; value: string }> {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const eq = part.indexOf("=");
+      if (eq <= 0) throw new Error(`Invalid CURSOR_MODEL_PARAMS entry: ${part} (expected id=value)`);
+      return { id: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() };
+    })
+    .filter((p) => p.id && p.value);
+}
+
 const backendRaw = (process.env.BRIDGE_BACKEND || "cdp").trim().toLowerCase();
 const backend = backendRaw === "sdk" ? "sdk" : "cdp";
 
@@ -34,7 +49,9 @@ export const config = {
   backend: backend as "cdp" | "sdk",
   cursorApiKey: optional("CURSOR_API_KEY") || "",
   cursorCwd,
-  cursorModel: process.env.CURSOR_MODEL?.trim() || "composer-2.5",
+  cursorModel: process.env.CURSOR_MODEL?.trim() || "muse-ember-1.1",
+  // SDK model params as "id=value,id=value" (e.g. "reasoning=high").
+  cursorModelParams: parseModelParams(process.env.CURSOR_MODEL_PARAMS),
   cursorCdpUrl: (process.env.CURSOR_CDP_URL || "http://127.0.0.1:9222").replace(/\/$/, ""),
   // Prefer Cursor window whose title/workspace matches this (default: pasta do CURSOR_CWD).
   cursorCdpTarget: (optional("CURSOR_CDP_TARGET") || basename(cursorCwd)).toLowerCase(),
@@ -96,6 +113,8 @@ export const config = {
   uploadsDir: resolve(cursorCwd, ".cursor-web-bridge-uploads"),
   publicDir: resolve(rootDir, "public"),
   agentIdPath: resolve(dataDir, "agent-id.json"),
+  // Per-room SDK agents (backend=sdk): one persisted agentId per room.
+  agentsDir: resolve(dataDir, "agents"),
   historyPath: resolve(dataDir, "room-history.jsonl"),
   artifactsPath: resolve(dataDir, "artifacts.json"),
   cookieName: "bridge_session",

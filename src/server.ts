@@ -18,7 +18,13 @@ import {
   setSessionCookie,
   validateDisplayName,
 } from "./auth.js";
-import { runChatTurn, type ChatAttachmentMeta, type ChatImage } from "./agent.js";
+import {
+  cancelRoomTurn,
+  runChatTurn,
+  validateSdkModel,
+  type ChatAttachmentMeta,
+  type ChatImage,
+} from "./agent.js";
 import { checkCdpHealth, clickDecision, cursorWindowOpen, inspectCursorWindow, requestTurnRelease, tailConsoleAfterTurn } from "./cdp/bridge.js";
 import {
   clearConsoles,
@@ -334,6 +340,7 @@ app.get("/api/health", async (c) => {
         id: room.id,
         title: room.cdpTitle,
         status: room.status,
+        busy: isRoomBusy(room.id),
         open: room.status === "ready" ? await cursorWindowOpen(room.cdpTitle) : false,
       });
     }
@@ -342,6 +349,7 @@ app.get("/api/health", async (c) => {
       {
         ok,
         backend: "cdp",
+        model: null,
         cdp,
         rooms: roomWindows,
         diskFreeMb: freeMb,
@@ -351,12 +359,20 @@ app.get("/api/health", async (c) => {
   }
 
   const ok = Boolean(config.cursorApiKey) && diskOk;
+  const rooms = await listRooms().catch(() => []);
   return c.json(
     {
       ok,
       backend: "sdk",
       cwd: config.cursorCwd,
       model: config.cursorModel,
+      modelParams: config.cursorModelParams,
+      rooms: rooms.map((room) => ({
+        id: room.id,
+        title: room.cdpTitle,
+        status: room.status,
+        busy: isRoomBusy(room.id),
+      })),
       diskFreeMb: freeMb,
     },
     ok ? 200 : 503,
@@ -873,7 +889,7 @@ app.post("/api/chat", requireAuth, async (c) => {
       } catch (err) {
         console.error(`[console] recorder start failed messageId=${assistantMessageId}`, err);
       }
-      if (!(await cursorWindowOpen(room.cdpTitle))) {
+      if (config.backend === "cdp" && !(await cursorWindowOpen(room.cdpTitle))) {
         broadcast(room.id, {
           type: "status",
           data: {
@@ -884,13 +900,17 @@ app.post("/api/chat", requireAuth, async (c) => {
           at: Date.now(),
         });
       }
-      await ensureRoomWindow(room);
+      if (config.backend === "cdp") {
+        await ensureRoomWindow(room);
+      }
       const result = await runChatTurn({
         text,
         images,
         attachments,
         target: room.cdpTitle,
         reopenWindow: () => ensureRoomWindow(room),
+        roomId: room.id,
+        folder: room.folder,
         handlers: {
           onText: (chunk) => {
             assistantText += chunk;
@@ -972,6 +992,29 @@ app.post("/api/chat", requireAuth, async (c) => {
       });
 
       await registerFromText(assistantText);
+
+      // SDK mode: run.wait() result is the canonical final reply. Prefer it
+      // over the streamed concatenation when it carries the full text.
+      if (
+        config.backend === "sdk" &&
+        result.finalText?.trim() &&
+        result.finalText.trim() !== assistantText.trim()
+      ) {
+        assistantText = result.finalText.trim();
+        recorder?.append("assistant-replace", assistantText);
+        broadcast(room.id, {
+          type: "assistant_replace",
+          data: {
+            messageId: assistantMessageId,
+            text: assistantText,
+            startedAt: turnStartedAt,
+            startedBy,
+            running: false,
+          },
+          at: Date.now(),
+        });
+        void registerFromText(assistantText);
+      }
 
       endReasonForLog = result.endReason || result.status || "finished";
       needsConsoleTail =
@@ -1337,11 +1380,13 @@ app.post("/api/decision", requireAuth, async (c) => {
 
 app.post("/api/turn/release", requireAuth, async (c) => {
   const user = getSessionUser(c)!;
-  if (config.backend !== "cdp") {
-    return apiError(c, "turn_release_sdk_unsupported", 409);
-  }
   const room = await readyRoom(c, (c.req.query("room") || "").trim() || GENERAL_ROOM_ID);
   if (isResponse(room)) return room;
+  if (config.backend === "sdk") {
+    const cancelled = await cancelRoomTurn(room.id);
+    console.log(`[turn-release] room=${room.id} by=${user.displayName} sdk-cancelled=${cancelled}`);
+    return c.json({ ok: true, released: cancelled, cancelled });
+  }
   const released = requestTurnRelease(room.cdpTitle);
   console.log(`[turn-release] room=${room.id} by=${user.displayName} released=${released}`);
   return c.json({ ok: true, released });
@@ -1497,14 +1542,24 @@ async function main(): Promise<void> {
     console.log(`[console] recovered ${recoveredConsoles} interrupted capture(s)`);
   }
   await prepareWorkspaceBase();
-  void ensureAllWindows();
-  startIdleWindowCloser();
+  if (config.backend === "cdp") {
+    void ensureAllWindows();
+    startIdleWindowCloser();
+  }
 
   console.log(`[bridge] backend -> ${config.backend}`);
   if (config.backend === "cdp") {
     console.log(`[bridge] cdp -> ${config.cursorCdpUrl}`);
   } else {
+    // Fail loud before serving: an SDK instance with an unavailable model
+    // must not start (and never silently fall back to another model).
+    await validateSdkModel();
     console.log(`[bridge] cwd agent -> ${config.cursorCwd}`);
+    console.log(
+      `[bridge] sdk model -> ${config.cursorModel} params=${
+        config.cursorModelParams.map((p) => `${p.id}=${p.value}`).join(",") || "-"
+      }`,
+    );
   }
   console.log(`[bridge] starting on http://${config.bindHost}:${config.port}`);
 

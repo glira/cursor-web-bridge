@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { Agent, CursorAgentError, type SDKAgent } from "@cursor/sdk";
+import { dirname, join } from "node:path";
+import { Agent, Cursor, CursorAgentError, type SDKAgent } from "@cursor/sdk";
 import { config } from "./config.js";
 import { runCdpChatTurn } from "./cdp/bridge.js";
 import type { StreamHandlers } from "./types.js";
@@ -19,14 +19,85 @@ export type ChatAttachmentMeta = {
   kind: "image" | "file";
 };
 
-type PersistedAgent = { agentId: string };
+type PersistedAgent = { agentId: string | null };
+type SDKRun = Awaited<ReturnType<SDKAgent["send"]>>;
 
-let agentHandle: SDKAgent | null = null;
-let agentBusy = false;
+type RoomAgentEntry = {
+  agent: SDKAgent;
+  run: SDKRun | null;
+};
 
-async function loadPersistedAgentId(): Promise<string | null> {
+const roomAgents = new Map<string, RoomAgentEntry>();
+
+function modelSelection() {
+  return {
+    id: config.cursorModel,
+    ...(config.cursorModelParams.length ? { params: config.cursorModelParams } : {}),
+  };
+}
+
+function agentOptions(cwd: string) {
+  return {
+    apiKey: config.cursorApiKey,
+    model: modelSelection(),
+    local: {
+      cwd,
+      // Load .cursor/rules, AGENTS.md and user MCP/settings from disk, like
+      // the IDE agent does. (Setting sources are a local-runtime concept.)
+      settingSources: ["project", "user"] as Array<"project" | "user">,
+    },
+  };
+}
+
+/**
+ * Boot guard for backend=sdk: confirm the configured model (and params) are
+ * actually available to this API key. Throws (service does not start in SDK
+ * mode) instead of silently falling back to another model.
+ */
+export async function validateSdkModel(): Promise<void> {
+  if (config.backend !== "sdk") return;
+  const models = await Cursor.models.list({ apiKey: config.cursorApiKey });
+  const ids = models.map((m) => m.id).filter(Boolean);
+  if (!ids.includes(config.cursorModel)) {
+    throw new Error(
+      `[agent] CURSOR_MODEL=${config.cursorModel} is not available to this API key. ` +
+        `Available models: ${ids.join(", ") || "(none)"}`,
+    );
+  }
+  const match = models.find((m) => m.id === config.cursorModel);
+  const definitions = match?.parameters ?? [];
+  for (const param of config.cursorModelParams) {
+    const def = definitions.find((d) => d.id === param.id);
+    if (!def) {
+      const valid = definitions.map((d) => d.id).filter(Boolean).join(", ") || "(none)";
+      throw new Error(
+        `[agent] CURSOR_MODEL_PARAMS: unknown parameter "${param.id}" for model ` +
+          `${config.cursorModel}. Valid parameters: ${valid}`,
+      );
+    }
+    const values = (def.values ?? []).map((v) => v.value).filter(Boolean) as string[];
+    if (values.length && !values.includes(param.value)) {
+      throw new Error(
+        `[agent] CURSOR_MODEL_PARAMS: invalid value "${param.value}" for parameter ` +
+          `${param.id} of model ${config.cursorModel}. Valid values: ${values.join(", ")}`,
+      );
+    }
+  }
+  console.log(
+    `[agent] model ok id=${config.cursorModel} params=${
+      config.cursorModelParams.map((p) => `${p.id}=${p.value}`).join(",") || "-"
+    }`,
+  );
+}
+
+function agentFileFor(roomId: string): string {
+  const safe = roomId.replace(/[^a-zA-Z0-9_-]/g, "_") || "default";
+  return join(config.agentsDir, `${safe}.json`);
+}
+
+async function loadPersistedAgentId(roomId: string): Promise<string | null> {
   try {
-    const raw = await readFile(config.agentIdPath, "utf8");
+    const raw = await readFile(agentFileFor(roomId), "utf8");
     const parsed = JSON.parse(raw) as PersistedAgent;
     return typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : null;
   } catch {
@@ -34,38 +105,40 @@ async function loadPersistedAgentId(): Promise<string | null> {
   }
 }
 
-async function persistAgentId(agentId: string): Promise<void> {
-  await mkdir(dirname(config.agentIdPath), { recursive: true });
+async function persistAgentId(roomId: string, agentId: string): Promise<void> {
+  const path = agentFileFor(roomId);
+  await mkdir(dirname(path), { recursive: true });
   const payload: PersistedAgent = { agentId };
-  await writeFile(config.agentIdPath, JSON.stringify(payload, null, 2), "utf8");
+  await writeFile(path, JSON.stringify(payload, null, 2), "utf8");
 }
 
-async function ensureAgent(): Promise<SDKAgent> {
-  if (agentHandle) return agentHandle;
+async function ensureRoomAgent(roomId: string, cwd: string): Promise<RoomAgentEntry> {
+  const existing = roomAgents.get(roomId);
+  if (existing) return existing;
 
-  const existingId = await loadPersistedAgentId();
+  const options = agentOptions(cwd);
+  const existingId = await loadPersistedAgentId(roomId);
   if (existingId) {
     try {
-      agentHandle = await Agent.resume(existingId, {
-        apiKey: config.cursorApiKey,
-        model: { id: config.cursorModel },
-        local: { cwd: config.cursorCwd },
-      });
-      console.log(`[agent] resumed ${agentHandle.agentId}`);
-      return agentHandle;
+      const agent = await Agent.resume(existingId, options);
+      console.log(`[agent] room=${roomId} resumed ${agent.agentId}`);
+      const entry: RoomAgentEntry = { agent, run: null };
+      roomAgents.set(roomId, entry);
+      return entry;
     } catch (err) {
-      console.warn("[agent] resume failed, creating new agent:", err instanceof Error ? err.message : err);
+      console.warn(
+        `[agent] room=${roomId} resume failed, creating new agent:`,
+        err instanceof Error ? err.message : err,
+      );
     }
   }
 
-  agentHandle = await Agent.create({
-    apiKey: config.cursorApiKey,
-    model: { id: config.cursorModel },
-    local: { cwd: config.cursorCwd },
-  });
-  await persistAgentId(agentHandle.agentId);
-  console.log(`[agent] created ${agentHandle.agentId}`);
-  return agentHandle;
+  const agent = await Agent.create(options);
+  await persistAgentId(roomId, agent.agentId);
+  console.log(`[agent] room=${roomId} created ${agent.agentId}`);
+  const entry: RoomAgentEntry = { agent, run: null };
+  roomAgents.set(roomId, entry);
+  return entry;
 }
 
 function buildPrompt(text: string, attachments: ChatAttachmentMeta[]): string {
@@ -83,6 +156,37 @@ function buildPrompt(text: string, attachments: ChatAttachmentMeta[]): string {
   return `${text.trim()}\n\n${header}`;
 }
 
+function describeEvent(evt: unknown): string {
+  try {
+    const text = JSON.stringify(evt) ?? String(evt);
+    return text.length > 20_000 ? `${text.slice(0, 20_000)}…[truncado]` : text;
+  } catch {
+    return String(evt);
+  }
+}
+
+/** Cancel the active SDK run of a room (the "Liberar" button in SDK mode). */
+export async function cancelRoomTurn(roomId: string): Promise<boolean> {
+  const entry = roomAgents.get(roomId);
+  const run = entry?.run;
+  if (!entry || !run) return false;
+  try {
+    if (run.supports("cancel")) {
+      await run.cancel();
+      console.log(`[agent] room=${roomId} run=${run.id} cancel requested`);
+      return true;
+    }
+    console.warn(`[agent] room=${roomId} run=${run.id} cancel not supported by this run`);
+    return false;
+  } catch (err) {
+    console.warn(
+      `[agent] room=${roomId} cancel failed:`,
+      err instanceof Error ? err.message : err,
+    );
+    return false;
+  }
+}
+
 export async function runChatTurn(opts: {
   text: string;
   images: ChatImage[];
@@ -90,59 +194,62 @@ export async function runChatTurn(opts: {
   handlers: StreamHandlers;
   target?: string;
   reopenWindow?: () => Promise<void>;
-}): Promise<{ agentId: string; runId: string; status: string; endReason?: string }> {
-    if (config.backend === "cdp") {
-      const prompt = buildPrompt(opts.text, opts.attachments);
-      if (!prompt.trim()) {
-        throw new Error("Send text (CDP mode cannot send images through the panel yet).");
-      }
-      if (opts.images.length > 0) {
-        opts.handlers.onStatus("cdp: images ignored in this mode");
-      }
-      return await runCdpChatTurn({
-        text: prompt,
-        target: opts.target,
-        handlers: opts.handlers,
-        reopenWindow: opts.reopenWindow,
-      });
-    }
-
-    if (agentBusy) {
-      throw new Error("A reply is already in progress. Wait for it to finish.");
-    }
-
-    agentBusy = true;
-    try {
-    const agent = await ensureAgent();
+  /** SDK mode: room whose agent/folder to use (ignored in CDP mode). */
+  roomId?: string;
+  folder?: string;
+}): Promise<{
+  agentId?: string;
+  runId?: string;
+  status: string;
+  endReason?: string;
+  finalText?: string;
+}> {
+  if (config.backend === "cdp") {
     const prompt = buildPrompt(opts.text, opts.attachments);
-    if (!prompt.trim() && opts.images.length === 0) {
-      throw new Error("Send text and/or a file.");
+    if (!prompt.trim()) {
+      throw new Error("Send text (CDP mode cannot send images through the panel yet).");
     }
+    if (opts.images.length > 0) {
+      opts.handlers.onStatus("cdp: images ignored in this mode");
+    }
+    return await runCdpChatTurn({
+      text: prompt,
+      target: opts.target,
+      handlers: opts.handlers,
+      reopenWindow: opts.reopenWindow,
+    });
+  }
 
-    opts.handlers.onStatus(`agent=${agent.agentId}`);
+  const roomId = opts.roomId || "default";
+  const cwd = opts.folder || config.cursorCwd;
+  const entry = await ensureRoomAgent(roomId, cwd);
+  if (entry.run) {
+    throw new Error("A reply is already in progress. Wait for it to finish.");
+  }
+
+  const prompt = buildPrompt(opts.text, opts.attachments);
+  if (!prompt.trim() && opts.images.length === 0) {
+    throw new Error("Send text and/or a file.");
+  }
+
+  try {
+    opts.handlers.onStatus(`agent=${entry.agent.agentId}`);
 
     const message =
       opts.images.length > 0
         ? {
             text: prompt || "Analyze the attached image(s).",
-            images: opts.images,
+            images: opts.images.map((img) => ({
+              data: img.data,
+              mimeType: img.mimeType,
+            })),
           }
         : prompt;
 
-    const run = await agent.send(message, {
-      model: { id: config.cursorModel },
-    });
-
-    console.log(`[agent] run started agentId=${agent.agentId} runId=${run.id}`);
-
-    const describeEvent = (evt: unknown): string => {
-      try {
-        const text = JSON.stringify(evt) ?? String(evt);
-        return text.length > 20_000 ? `${text.slice(0, 20_000)}…[truncado]` : text;
-      } catch {
-        return String(evt);
-      }
-    };
+    const run = await entry.agent.send(message, { model: modelSelection() });
+    entry.run = run;
+    console.log(`[agent] room=${roomId} run started agentId=${entry.agent.agentId} runId=${run.id}`);
+    opts.handlers.onStatus(`sdk run=${run.id}`);
 
     for await (const event of run.stream()) {
       if (event.type === "assistant") {
@@ -160,10 +267,8 @@ export async function runChatTurn(opts: {
       }
 
       if (event.type === "tool_call") {
-        const name = "name" in event && typeof event.name === "string" ? event.name : "tool";
-        const status =
-          "status" in event && typeof event.status === "string" ? event.status : "running";
-        opts.handlers.onActivity?.([`${name} (${status})`]);
+        const status = event.status || "running";
+        opts.handlers.onActivity?.([`${event.name} (${status})`]);
         // Full event (args/result when present) goes to the console capture,
         // not just the short "name (status)" activity line.
         opts.handlers.onConsoleChunk?.({
@@ -183,9 +288,7 @@ export async function runChatTurn(opts: {
       }
 
       if (event.type === "status") {
-        const status =
-          "status" in event && typeof event.status === "string" ? event.status : "RUNNING";
-        opts.handlers.onActivity?.([`Status: ${status}`]);
+        opts.handlers.onActivity?.([`Status: ${event.status}`]);
         opts.handlers.onConsoleChunk?.({
           kind: "sdk:status",
           text: describeEvent(event),
@@ -193,8 +296,30 @@ export async function runChatTurn(opts: {
         continue;
       }
 
+      if (event.type === "summary") {
+        opts.handlers.onActivity?.([
+          `Resumo da conversa: ${event.status}${event.fallback ? " (fallback)" : ""}`,
+        ]);
+        opts.handlers.onConsoleChunk?.({
+          kind: "sdk:summary",
+          text: describeEvent(event),
+        });
+        continue;
+      }
+
+      if (event.type === "task") {
+        if (event.text) opts.handlers.onActivity?.([event.text]);
+        opts.handlers.onConsoleChunk?.({
+          kind: "sdk:task",
+          text: describeEvent(event),
+        });
+        continue;
+      }
+
+      // system / user / request / usage and any future event types: keep the
+      // full payload in the console capture, never break the stream.
       opts.handlers.onConsoleChunk?.({
-        kind: `sdk:${String((event as { type?: unknown }).type || "event")}`,
+        kind: `sdk:${event.type}`,
         text: describeEvent(event),
       });
     }
@@ -202,10 +327,13 @@ export async function runChatTurn(opts: {
     opts.handlers.onActivity?.([]);
 
     const result = await run.wait();
+    const finalText = result.result?.trim() ? result.result.trim() : undefined;
     return {
-      agentId: agent.agentId,
+      agentId: entry.agent.agentId,
       runId: run.id,
       status: result.status,
+      endReason: result.status,
+      finalText,
     };
   } catch (err) {
     if (err instanceof CursorAgentError) {
@@ -213,19 +341,33 @@ export async function runChatTurn(opts: {
     }
     throw err;
   } finally {
-    agentBusy = false;
+    entry.run = null;
   }
 }
 
-export async function resetAgentSession(): Promise<void> {
-  if (agentHandle) {
-    try {
-      await agentHandle[Symbol.asyncDispose]();
-    } catch {
-      // ignore dispose errors
+export async function resetAgentSession(roomId?: string): Promise<void> {
+  const targets = roomId ? [roomId] : [...roomAgents.keys()];
+  for (const id of targets) {
+    const entry = roomAgents.get(id);
+    if (entry) {
+      try {
+        await entry.agent[Symbol.asyncDispose]();
+      } catch {
+        // ignore dispose errors
+      }
+      roomAgents.delete(id);
     }
-    agentHandle = null;
+    const path = agentFileFor(id);
+    await mkdir(dirname(path), { recursive: true });
+    const payload: PersistedAgent = { agentId: null };
+    await writeFile(path, JSON.stringify(payload, null, 2), "utf8").catch(() => undefined);
   }
-  await mkdir(dirname(config.agentIdPath), { recursive: true });
-  await writeFile(config.agentIdPath, JSON.stringify({ agentId: null }, null, 2), "utf8");
+  if (!roomId) {
+    // Legacy single-agent file (pre per-room agents).
+    await mkdir(dirname(config.agentIdPath), { recursive: true });
+    const payload: PersistedAgent = { agentId: null };
+    await writeFile(config.agentIdPath, JSON.stringify(payload, null, 2), "utf8").catch(
+      () => undefined,
+    );
+  }
 }

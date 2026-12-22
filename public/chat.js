@@ -317,7 +317,8 @@ function buildMetaText(meta) {
         Date.now() - (meta.createdAt || meta.startedAt || Date.now()),
       );
       if (start) parts.push(t("meta.started", { time: start }));
-      parts.push(meta.awaitingFinal ? t("meta.awaiting") : t("meta.running"));
+      if (meta.run?.state === "reconectando") parts.push(runStateLabel(meta.run));
+      else parts.push(meta.awaitingFinal ? t("meta.awaiting") : t("meta.running"));
       if (elapsed) parts.push(elapsed);
       return parts.join(" · ");
     }
@@ -344,6 +345,7 @@ const RUN_STATE_LABELS = {
   em_execucao: "Em execução",
   recebendo_resposta: "Recebendo resposta",
   finalizando: "Finalizando resposta",
+  reconectando: "Reconectando ao Cursor",
   concluida: "Concluída",
   falha: "Falha",
   interrompida: "Interrompida",
@@ -361,12 +363,40 @@ function formatDateTime(ts) {
   });
 }
 
+function reconnectSummary(run) {
+  const list = Array.isArray(run?.reconnects) ? run.reconnects : [];
+  const resumed = list.filter((r) => r.phase === "resumed").length;
+  const sdkRetries = list.filter((r) => r.phase === "reconnecting").length;
+  const lastRetry = [...list].reverse().find((r) => r.phase === "retry" || r.phase === "reconnecting");
+  return { list, resumed, sdkRetries, total: resumed + sdkRetries, lastRetry };
+}
+
+function runStateLabel(run) {
+  const base = RUN_STATE_LABELS[run.state] || run.state || "";
+  const rc = reconnectSummary(run);
+  if (run.state === "reconectando" && rc.lastRetry) {
+    return rc.lastRetry.source === "resumeTurn"
+      ? `${base} (tentativa ${rc.lastRetry.attempt}/3)`
+      : `${base} (SDK, tentativa ${rc.lastRetry.attempt})`;
+  }
+  if (run.state === "falha" && /Conexão com o Cursor caiu/.test(run.error || "")) {
+    return "Falha (conexão)";
+  }
+  if (run.state === "concluida" && rc.total > 0) {
+    return `${base} · ${rc.total} reconex${rc.total === 1 ? "ão" : "ões"}`;
+  }
+  return base;
+}
+
 function buildRunPanelText(run) {
   if (!run) return "";
   const lines = [];
   lines.push(`Execução: ${run.runId || "—"}`);
   if (run.agentId) lines.push(`Agente: ${run.agentId}`);
-  lines.push(`Estado: ${RUN_STATE_LABELS[run.state] || run.state || "—"}`);
+  lines.push(`Estado: ${runStateLabel(run) || "—"}`);
+  if (Array.isArray(run.runIds) && run.runIds.length > 1) {
+    lines.push(`Execuções do turno: ${run.runIds.join(", ")}`);
+  }
   if (Array.isArray(run.states) && run.states.length) {
     lines.push(
       `Linha do tempo: ${run.states
@@ -398,6 +428,25 @@ function buildRunPanelText(run) {
   lines.push(`Integridade: ${integrityLabel}`);
   if (run.resultKind) lines.push(`Tipo de retorno: ${run.resultKind}`);
   if (run.error) lines.push(`Erro: ${run.error}`);
+  {
+    const rc = reconnectSummary(run);
+    if (rc.list.length) {
+      const phaseLabel = {
+        reconnecting: "SDK reconectando",
+        connected: "conexão restabelecida",
+        retry: "conexão caiu, nova tentativa",
+        resumed: "turno retomado",
+        gave_up: "reconexão esgotada",
+      };
+      lines.push("Reconexões:");
+      for (const r of rc.list) {
+        const who = r.source === "sdk" ? "SDK" : "ponte";
+        const run2 = r.runId ? ` run=${r.runId}` : "";
+        const why = r.reason ? ` — ${r.reason}` : "";
+        lines.push(`- ${formatDateTime(r.at)} [${who}] ${phaseLabel[r.phase] || r.phase} #${r.attempt}${run2}${why}`);
+      }
+    }
+  }
   if (Array.isArray(run.files) && run.files.length) {
     lines.push("Arquivos:");
     for (const f of run.files) {
@@ -440,7 +489,7 @@ function syncRunPanel(messageId) {
   const summary = panel.querySelector(".run-panel-summary");
   const mark = run.integrity === "ok" ? " ✓ íntegra" : run.integrity === "mismatch" ? " ⚠ divergente" : "";
   if (summary) {
-    summary.textContent = `Detalhes da execução · ${RUN_STATE_LABELS[run.state] || run.state || ""}${mark}`;
+    summary.textContent = `Detalhes da execução · ${runStateLabel(run)}${mark}`;
   }
   const body = panel.querySelector(".run-panel-body");
   if (body) body.textContent = buildRunPanelText(run);

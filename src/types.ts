@@ -33,6 +33,21 @@ export type RunInfo = {
   phase: "recebida" | "em_execucao" | "finalizando";
 };
 
+/**
+ * Connection events of an SDK turn:
+ * - sdk-reconnecting / sdk-connected: the SDK's own transport retry;
+ * - resume-retry: run died on a transport error, bridge will resumeTurn();
+ * - resume-started: resumeTurn() returned a new run that continues the turn;
+ * - resume-gave-up: retries exhausted (or resume not possible).
+ */
+export type ConnectionEvent = {
+  phase: "sdk-reconnecting" | "sdk-connected" | "resume-retry" | "resume-started" | "resume-gave-up";
+  attempt: number;
+  maxAttempts?: number;
+  runId?: string;
+  reason?: string;
+};
+
 /** Minimal recorder surface the CDP bridge/SDK driver need (no import cycle). */
 export type ConsoleRecorderLike = {
   append: (kind: string, text: string) => void;
@@ -60,6 +75,8 @@ export type StreamHandlers = {
   onToolEvent?: (evt: ToolEventInfo) => void;
   /** SDK run lifecycle: received / first stream event / waiting final result. */
   onRunInfo?: (info: RunInfo) => void;
+  /** Transport loss / reconnection progress (SDK retry and bridge resumeTurn). */
+  onConnection?: (evt: ConnectionEvent) => void;
   onConsoleGap?: (start: number, end: number, kind: string) => void;
   /** Per-turn console recorder (CDP polls terminals/DOM through it). */
   consoleRecorder?: ConsoleRecorderLike;

@@ -25,6 +25,7 @@ export type RunState =
   | "em_execucao"
   | "recebendo_resposta"
   | "finalizando"
+  | "reconectando"
   | "concluida"
   | "falha"
   | "interrompida"
@@ -59,9 +60,25 @@ export type RunStep = {
 };
 
 /** Per-turn execution record (SDK run lifecycle + evidence). */
+export type RunReconnect = {
+  at: number;
+  /** 1-based attempt number (SDK transport retry or bridge resumeTurn). */
+  attempt: number;
+  source: "sdk" | "resumeTurn";
+  /** sdk: "reconnecting" | "connected"; resumeTurn: "retry" | "resumed" | "gave_up". */
+  phase: string;
+  runId?: string;
+  reason?: string;
+};
+
 export type RunRecord = {
   agentId?: string;
   runId?: string;
+  /** Every SDK run of this turn (resumeTurn starts a new one). */
+  runIds?: string[];
+  reconnects?: RunReconnect[];
+  /** State to return to once a reconnection succeeds. */
+  stateBeforeReconnect?: RunState;
   state: RunState;
   states: Array<{ state: RunState; at: number }>;
   sentAt: number;
@@ -133,9 +150,18 @@ export function newRunRecord(sentAt: number): RunRecord {
 
 const RUN_LOCKED_STATES: RunState[] = ["concluida", "falha", "interrompida"];
 
+const RECONNECTABLE_FROM: RunState[] = ["recebida", "em_execucao", "recebendo_resposta", "finalizando"];
+
 export function setRunState(run: RunRecord, state: RunState, at = Date.now()): void {
   run.lastEventAt = at;
   if (run.state === state) return;
+  if (state === "reconectando") {
+    if (!RECONNECTABLE_FROM.includes(run.state)) return;
+    run.stateBeforeReconnect = run.state;
+  } else if (run.state === "reconectando" && !RUN_LOCKED_STATES.includes(state)) {
+    // Back from a reconnect: any live state is fine.
+    run.stateBeforeReconnect = undefined;
+  }
   // Terminal states are locked; aguardando_reconciliacao may still resolve
   // to a final state (CDP tail). Everything else is driven by real events.
   if (RUN_LOCKED_STATES.includes(run.state)) return;

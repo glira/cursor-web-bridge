@@ -1339,8 +1339,73 @@ app.post("/api/chat", requireAuth, async (c) => {
           },
           onRunInfo: (info) => {
             if (info.agentId) runRecord.agentId = info.agentId;
-            if (info.runId) runRecord.runId = info.runId;
+            if (info.runId) {
+              runRecord.runId = info.runId;
+              runRecord.runIds = runRecord.runIds || [];
+              if (!runRecord.runIds.includes(info.runId)) runRecord.runIds.push(info.runId);
+            }
+            // While reconnecting, stream/finalize markers must not mask it.
+            if (runRecord.state === "reconectando" && info.phase !== "em_execucao") return;
             applyRunState(info.phase);
+          },
+          onConnection: (evt) => {
+            const now = Date.now();
+            runRecord.reconnects = runRecord.reconnects || [];
+            const source = evt.phase.startsWith("sdk") ? "sdk" : "resumeTurn";
+            const phase =
+              evt.phase === "sdk-reconnecting"
+                ? "reconnecting"
+                : evt.phase === "sdk-connected"
+                  ? "connected"
+                  : evt.phase === "resume-retry"
+                    ? "retry"
+                    : evt.phase === "resume-started"
+                      ? "resumed"
+                      : "gave_up";
+            runRecord.reconnects.push({
+              at: now,
+              attempt: evt.attempt,
+              source,
+              phase,
+              runId: evt.runId,
+              reason: evt.reason?.slice(0, 300),
+            });
+            if (evt.runId) {
+              runRecord.runIds = runRecord.runIds || [];
+              if (!runRecord.runIds.includes(evt.runId)) runRecord.runIds.push(evt.runId);
+              if (evt.phase === "resume-started") runRecord.runId = evt.runId;
+            }
+            const label =
+              evt.phase === "sdk-reconnecting"
+                ? `Reconectando ao Cursor (SDK, tentativa ${evt.attempt})`
+                : evt.phase === "sdk-connected"
+                  ? "Conexão com o Cursor restabelecida"
+                  : evt.phase === "resume-retry"
+                    ? `Conexão caiu; retomando o turno (tentativa ${evt.attempt}/${evt.maxAttempts ?? 3})`
+                    : evt.phase === "resume-started"
+                      ? `Turno retomado (run ${evt.runId ?? "-"})`
+                      : `Reconexão esgotada após ${evt.attempt} tentativa(s)`;
+            recordConsole("connection", `${label}${evt.reason ? ` — ${evt.reason}` : ""}`);
+            broadcast(room.id, {
+              type: "agent_activity",
+              data: {
+                lines: [label],
+                messageId: assistantMessageId,
+                startedAt: turnStartedAt,
+                elapsedMs: now - turnStartedAt,
+              },
+              at: now,
+            });
+            if (evt.phase === "sdk-reconnecting" || evt.phase === "resume-retry") {
+              applyRunState("reconectando");
+            } else if (evt.phase === "sdk-connected" || evt.phase === "resume-started") {
+              const back = runRecord.stateBeforeReconnect || "em_execucao";
+              if (runRecord.state === "reconectando") applyRunState(back === "finalizando" ? "em_execucao" : back);
+              else broadcastRun();
+            } else {
+              broadcastRun();
+              scheduleRunSave();
+            }
           },
           onToolEvent: (evt) => {
             // Serialize: a terminal event must not overtake the "running"
@@ -1363,11 +1428,15 @@ app.post("/api/chat", requireAuth, async (c) => {
 
       await registerFromText(assistantText);
       const streamedText = assistantText;
+      const wasResumed = config.backend === "sdk" && Boolean(result.resumed);
 
       // SDK mode: run.wait() result is the canonical final reply. Prefer it
       // over the streamed concatenation when it carries the full text.
+      // After a resumeTurn the last run's result only holds the
+      // continuation, so the accumulated stream of all runs stays canonical.
       if (
         config.backend === "sdk" &&
+        !wasResumed &&
         result.finalText?.trim() &&
         result.finalText.trim() !== assistantText.trim()
       ) {
@@ -1423,11 +1492,23 @@ app.post("/api/chat", requireAuth, async (c) => {
       // flag mismatch when the final text is not the tail of the stream.
       const streamedTrimmed = streamedText.trim();
       const finalTrimmed = assistantText.trim();
-      const integrityMismatch =
-        config.backend === "sdk" &&
-        streamedTrimmed !== "" &&
-        finalTrimmed !== "" &&
-        !streamedTrimmed.endsWith(finalTrimmed);
+      // Resumed turn: canonical = accumulated stream; the last run's own
+      // result must be its tail.
+      const lastRunFinal = (result.finalText || "").trim();
+      const integrityMismatch = wasResumed
+        ? lastRunFinal !== "" && streamedTrimmed !== "" && !streamedTrimmed.endsWith(lastRunFinal)
+        : config.backend === "sdk" &&
+          streamedTrimmed !== "" &&
+          finalTrimmed !== "" &&
+          !streamedTrimmed.endsWith(finalTrimmed);
+      if (result.runIds?.length) {
+        runRecord.runIds = Array.from(new Set([...(runRecord.runIds || []), ...result.runIds]));
+      }
+      if (result.status === "error" && result.errorMessage) {
+        runRecord.error = result.connectionLost
+          ? `Conexão com o Cursor caiu (${result.resumeAttempts ?? 0} tentativa(s) de reconexão): ${result.errorMessage}`
+          : result.errorMessage;
+      }
       const finalState = mapFinalRunState(config.backend, result.status || endReasonForLog, endReasonForLog);
       const completedAt = Date.now();
       runRecord.completedAt = completedAt;

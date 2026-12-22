@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Agent, Cursor, CursorAgentError, type SDKAgent } from "@cursor/sdk";
+import { Agent, Cursor, CursorAgentError, type SDKAgent, type SDKConnectionState } from "@cursor/sdk";
 import { config } from "./config.js";
 import { runCdpChatTurn } from "./cdp/bridge.js";
 import type { StreamHandlers } from "./types.js";
@@ -25,7 +25,136 @@ type SDKRun = Awaited<ReturnType<SDKAgent["send"]>>;
 type RoomAgentEntry = {
   agent: SDKAgent;
   run: SDKRun | null;
+  /** Set by cancelRoomTurn so a pending reconnect does not start a new run. */
+  cancelState?: { cancelled: boolean };
 };
+
+/** resumeTurn() attempts after the SDK's own transport retry gave up. */
+const MAX_RESUME_ATTEMPTS = 3;
+const RESUME_BACKOFF_MS = [5_000, 15_000, 30_000];
+
+const TRANSPORT_ERROR_RE =
+  /NGHTTP2|Stream closed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|network|UNAVAILABLE|fetch failed|connection (reset|closed|lost)|other side closed|premature close|aborted/i;
+
+/** True for connection/transport losses (retryable); false for model/schema/limit errors. */
+export function isTransportError(message: string): boolean {
+  if (!message) return false;
+  if (/run_limit_reached|structured_output|InvalidArgument|quota|unauthor|forbidden|401|403/i.test(message)) {
+    return false;
+  }
+  return TRANSPORT_ERROR_RE.test(message);
+}
+
+function sleepCancellable(ms: number, state: { cancelled: boolean }): Promise<void> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      if (state.cancelled || Date.now() - started >= ms) return resolve();
+      setTimeout(tick, Math.min(500, ms));
+    };
+    tick();
+  });
+}
+
+/**
+ * Test-only fault injection: BRIDGE_TEST_DROP_AFTER_MS=<ms> simulates a
+ * NGHTTP2_INTERNAL_ERROR on the stream after <ms>. BRIDGE_TEST_DROP_TIMES
+ * (default 1) = how many consecutive runs of a turn get dropped.
+ */
+function testDropMs(attemptIndex: number): number | undefined {
+  const ms = Number(process.env.BRIDGE_TEST_DROP_AFTER_MS || 0);
+  if (!ms) return undefined;
+  const times = Number(process.env.BRIDGE_TEST_DROP_TIMES || 1);
+  return attemptIndex < times ? ms : undefined;
+}
+
+type RunStreamOptions = {
+  handlers: StreamHandlers;
+  agentId: string;
+  announceExecution: boolean;
+  dropAfterMs?: number;
+  onText: (text: string) => void;
+};
+
+/** Forward one SDK run's stream to the bridge handlers. */
+async function consumeRunStream(run: SDKRun, o: RunStreamOptions): Promise<void> {
+  const h = o.handlers;
+  let sawStreamEvent = false;
+  const dropAt = o.dropAfterMs ? Date.now() + o.dropAfterMs : 0;
+  for await (const event of run.stream()) {
+    if (dropAt && Date.now() >= dropAt) {
+      throw new Error("Stream closed with error code NGHTTP2_INTERNAL_ERROR (simulado)");
+    }
+    if (!sawStreamEvent) {
+      sawStreamEvent = true;
+      if (o.announceExecution) {
+        h.onRunInfo?.({ phase: "em_execucao", agentId: o.agentId, runId: run.id });
+      }
+    }
+    if (event.type === "assistant") {
+      for (const block of event.message.content) {
+        if (block.type === "text" && block.text) {
+          o.onText(block.text);
+          h.onText(block.text);
+        } else {
+          h.onConsoleChunk?.({ kind: "sdk:assistant-block", text: describeEvent(block) });
+        }
+      }
+      continue;
+    }
+
+    if (event.type === "tool_call") {
+      const status = event.status || "running";
+      h.onActivity?.([`${event.name} (${status})`]);
+      // Structured evidence for the server (file edits, shell steps).
+      // Real payload: {name, status, call_id, args, result:{status,value}}.
+      const raw = event as unknown as Record<string, unknown>;
+      h.onToolEvent?.({
+        name: String(raw.name ?? event.name ?? "tool"),
+        status: String(raw.status ?? status),
+        callId:
+          typeof raw.call_id === "string"
+            ? raw.call_id
+            : typeof raw.callId === "string"
+              ? raw.callId
+              : undefined,
+        args: raw.args,
+        result: raw.result,
+        at: Date.now(),
+      });
+      h.onConsoleChunk?.({ kind: "sdk:tool_call", text: describeEvent(event) });
+      continue;
+    }
+
+    if (event.type === "thinking") {
+      h.onActivity?.(["Thinking…"]);
+      h.onConsoleChunk?.({ kind: "sdk:thinking", text: describeEvent(event) });
+      continue;
+    }
+
+    if (event.type === "status") {
+      h.onActivity?.([`Status: ${event.status}`]);
+      h.onConsoleChunk?.({ kind: "sdk:status", text: describeEvent(event) });
+      continue;
+    }
+
+    if (event.type === "summary") {
+      h.onActivity?.([`Resumo da conversa: ${event.status}${event.fallback ? " (fallback)" : ""}`]);
+      h.onConsoleChunk?.({ kind: "sdk:summary", text: describeEvent(event) });
+      continue;
+    }
+
+    if (event.type === "task") {
+      if (event.text) h.onActivity?.([event.text]);
+      h.onConsoleChunk?.({ kind: "sdk:task", text: describeEvent(event) });
+      continue;
+    }
+
+    // system / user / request / usage and any future event types: keep the
+    // full payload in the console capture, never break the stream.
+    h.onConsoleChunk?.({ kind: `sdk:${event.type}`, text: describeEvent(event) });
+  }
+}
 
 const roomAgents = new Map<string, RoomAgentEntry>();
 
@@ -168,8 +297,9 @@ function describeEvent(evt: unknown): string {
 /** Cancel the active SDK run of a room (the "Liberar" button in SDK mode). */
 export async function cancelRoomTurn(roomId: string): Promise<boolean> {
   const entry = roomAgents.get(roomId);
+  if (entry?.cancelState) entry.cancelState.cancelled = true;
   const run = entry?.run;
-  if (!entry || !run) return false;
+  if (!entry || !run) return Boolean(entry?.cancelState);
   try {
     if (run.supports("cancel")) {
       await run.cancel();
@@ -200,9 +330,18 @@ export async function runChatTurn(opts: {
 }): Promise<{
   agentId?: string;
   runId?: string;
+  /** Every SDK run of the turn (more than one after resumeTurn). */
+  runIds?: string[];
+  resumed?: boolean;
+  resumeAttempts?: number;
   status: string;
   endReason?: string;
+  errorMessage?: string;
+  /** Final failure was a transport loss (after all reconnection attempts). */
+  connectionLost?: boolean;
   finalText?: string;
+  /** Text streamed across all runs of the turn. */
+  streamedText?: string;
 }> {
   if (config.backend === "cdp") {
     const prompt = buildPrompt(opts.text, opts.attachments);
@@ -246,8 +385,34 @@ export async function runChatTurn(opts: {
           }
         : prompt;
 
-    const run = await entry.agent.send(message, { model: modelSelection() });
+    const connectionListener = (state: SDKConnectionState) => {
+      try {
+        if (state.state === "reconnecting") {
+          console.log(
+            `[agent] room=${roomId} sdk reconnecting attempt=${state.attempt} trigger=${state.trigger?.errorClass ?? "-"}`,
+          );
+          opts.handlers.onConnection?.({
+            phase: "sdk-reconnecting",
+            attempt: state.attempt,
+            runId: entry.run?.id,
+            reason: state.trigger?.stallAborted
+              ? "stall"
+              : state.trigger?.errorClass || undefined,
+          });
+        } else {
+          console.log(`[agent] room=${roomId} sdk connected`);
+          opts.handlers.onConnection?.({ phase: "sdk-connected", attempt: 0, runId: entry.run?.id });
+        }
+      } catch {
+        // a listener error must never abort the SDK retry
+      }
+    };
+    const localSend = { onConnectionStateChange: connectionListener };
+
+    let run = await entry.agent.send(message, { model: modelSelection(), local: localSend });
     entry.run = run;
+    const cancelState = { cancelled: false };
+    entry.cancelState = cancelState;
     console.log(`[agent] room=${roomId} run started agentId=${entry.agent.agentId} runId=${run.id}`);
     opts.handlers.onStatus(`sdk run=${run.id}`);
     opts.handlers.onRunInfo?.({
@@ -256,119 +421,170 @@ export async function runChatTurn(opts: {
       runId: run.id,
     });
 
-    let sawStreamEvent = false;
-    for await (const event of run.stream()) {
-      if (!sawStreamEvent) {
-        sawStreamEvent = true;
+    const runIds: string[] = [run.id];
+    let resumeAttempts = 0;
+    let streamedThisRun = "";
+    let accumulated = "";
+    let lastError: string | undefined;
+    let notResumable: string | undefined;
+    let result: Awaited<ReturnType<SDKRun["wait"]>>;
+    let firstRun = true;
+
+    for (;;) {
+      const failAfter = testDropMs(firstRun ? 0 : resumeAttempts);
+      streamedThisRun = "";
+      let streamError: string | undefined;
+      try {
+        await consumeRunStream(run, {
+          handlers: opts.handlers,
+          agentId: entry.agent.agentId,
+          announceExecution: firstRun,
+          dropAfterMs: failAfter,
+          onText: (t) => {
+            streamedThisRun += t;
+            accumulated += t;
+          },
+        });
+      } catch (err) {
+        // A stream that throws (instead of ending with status ERROR) is the
+        // same transport loss seen from the iterator side.
+        streamError = err instanceof Error ? err.message : String(err);
+        console.warn(`[agent] room=${roomId} run=${run.id} stream threw: ${streamError}`);
+      }
+
+      opts.handlers.onActivity?.([]);
+      if (!streamError) {
         opts.handlers.onRunInfo?.({
-          phase: "em_execucao",
+          phase: "finalizando",
           agentId: entry.agent.agentId,
           runId: run.id,
         });
       }
-      if (event.type === "assistant") {
-        for (const block of event.message.content) {
-          if (block.type === "text" && block.text) {
-            opts.handlers.onText(block.text);
-          } else {
-            opts.handlers.onConsoleChunk?.({
-              kind: "sdk:assistant-block",
-              text: describeEvent(block),
-            });
-          }
+
+      if (streamError && isTransportError(streamError)) {
+        result = { id: run.id, status: "error", error: { message: streamError } };
+      } else {
+        try {
+          result = await run.wait();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!isTransportError(msg)) throw err;
+          result = { id: run.id, status: "error", error: { message: msg } };
         }
-        continue;
+      }
+      firstRun = false;
+
+      const errMsg = result.error?.message || streamError || "";
+      const transportLoss = result.status === "error" && isTransportError(errMsg);
+      if (!transportLoss || cancelState.cancelled) break;
+
+      lastError = errMsg;
+      if (resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+        opts.handlers.onConnection?.({
+          phase: "resume-gave-up",
+          attempt: resumeAttempts,
+          maxAttempts: MAX_RESUME_ATTEMPTS,
+          runId: run.id,
+          reason: errMsg,
+        });
+        break;
+      }
+      if (typeof entry.agent.resumeTurn !== "function") {
+        opts.handlers.onConnection?.({
+          phase: "resume-gave-up",
+          attempt: resumeAttempts,
+          maxAttempts: MAX_RESUME_ATTEMPTS,
+          runId: run.id,
+          reason: `${errMsg} (resumeTurn indisponível)`,
+        });
+        break;
       }
 
-      if (event.type === "tool_call") {
-        const status = event.status || "running";
-        opts.handlers.onActivity?.([`${event.name} (${status})`]);
-        // Structured evidence for the server (file edits, shell steps).
-        // Real payload: {name, status, call_id, args, result:{status,value}}.
-        const raw = event as unknown as Record<string, unknown>;
-        opts.handlers.onToolEvent?.({
-          name: String(raw.name ?? event.name ?? "tool"),
-          status: String(raw.status ?? status),
-          callId:
-            typeof raw.call_id === "string"
-              ? raw.call_id
-              : typeof raw.callId === "string"
-                ? raw.callId
-                : undefined,
-          args: raw.args,
-          result: raw.result,
-          at: Date.now(),
+      resumeAttempts += 1;
+      const waitMs = RESUME_BACKOFF_MS[resumeAttempts - 1] ?? 30_000;
+      console.warn(
+        `[agent] room=${roomId} run=${run.id} transport loss "${errMsg}" -> resumeTurn attempt ${resumeAttempts}/${MAX_RESUME_ATTEMPTS} in ${waitMs}ms`,
+      );
+      opts.handlers.onConnection?.({
+        phase: "resume-retry",
+        attempt: resumeAttempts,
+        maxAttempts: MAX_RESUME_ATTEMPTS,
+        runId: run.id,
+        reason: errMsg,
+      });
+      // The SDK refuses resumeTurn() while it believes this process still
+      // owns the dropped run ("may still run it"). A run whose stream died
+      // is lost to us anyway: end it so its last checkpoint is released.
+      if (run.status === "running" && run.supports("cancel")) {
+        await run.cancel().catch((err) => {
+          console.warn(
+            `[agent] room=${roomId} run=${run.id} cancel before resume failed:`,
+            err instanceof Error ? err.message : err,
+          );
         });
-        // Full event (args/result when present) goes to the console capture,
-        // not just the short "name (status)" activity line.
-        opts.handlers.onConsoleChunk?.({
-          kind: "sdk:tool_call",
-          text: describeEvent(event),
-        });
-        continue;
       }
+      await sleepCancellable(waitMs, cancelState);
+      if (cancelState.cancelled) break;
 
-      if (event.type === "thinking") {
-        opts.handlers.onActivity?.(["Thinking…"]);
-        opts.handlers.onConsoleChunk?.({
-          kind: "sdk:thinking",
-          text: describeEvent(event),
+      let resumed: SDKRun | null = null;
+      try {
+        resumed = await entry.agent.resumeTurn({ model: modelSelection(), local: localSend });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[agent] room=${roomId} resumeTurn attempt ${resumeAttempts} failed: ${msg}`);
+        lastError = msg;
+        if (isTransportError(msg) || /agent_busy|may still run it/i.test(msg)) {
+          // Network still down (or checkpoint still settling): count it and retry.
+          continue;
+        }
+        // Not resumable (e.g. the turn saved no checkpoint yet). Resending
+        // the prompt automatically is unsafe (part of it may have run).
+        notResumable = msg;
+        opts.handlers.onConnection?.({
+          phase: "resume-gave-up",
+          attempt: resumeAttempts,
+          maxAttempts: MAX_RESUME_ATTEMPTS,
+          reason: msg,
         });
-        continue;
+        break;
       }
-
-      if (event.type === "status") {
-        opts.handlers.onActivity?.([`Status: ${event.status}`]);
-        opts.handlers.onConsoleChunk?.({
-          kind: "sdk:status",
-          text: describeEvent(event),
-        });
-        continue;
-      }
-
-      if (event.type === "summary") {
-        opts.handlers.onActivity?.([
-          `Resumo da conversa: ${event.status}${event.fallback ? " (fallback)" : ""}`,
-        ]);
-        opts.handlers.onConsoleChunk?.({
-          kind: "sdk:summary",
-          text: describeEvent(event),
-        });
-        continue;
-      }
-
-      if (event.type === "task") {
-        if (event.text) opts.handlers.onActivity?.([event.text]);
-        opts.handlers.onConsoleChunk?.({
-          kind: "sdk:task",
-          text: describeEvent(event),
-        });
-        continue;
-      }
-
-      // system / user / request / usage and any future event types: keep the
-      // full payload in the console capture, never break the stream.
-      opts.handlers.onConsoleChunk?.({
-        kind: `sdk:${event.type}`,
-        text: describeEvent(event),
+      run = resumed;
+      entry.run = run;
+      runIds.push(run.id);
+      console.log(`[agent] room=${roomId} resumeTurn attempt=${resumeAttempts} newRun=${run.id}`);
+      opts.handlers.onStatus(`sdk resumed run=${run.id}`);
+      opts.handlers.onConnection?.({
+        phase: "resume-started",
+        attempt: resumeAttempts,
+        maxAttempts: MAX_RESUME_ATTEMPTS,
+        runId: run.id,
       });
     }
 
-    opts.handlers.onActivity?.([]);
-    opts.handlers.onRunInfo?.({
-      phase: "finalizando",
-      agentId: entry.agent.agentId,
-      runId: run.id,
-    });
-
-    const result = await run.wait();
+    // "Liberar" during a reconnect: the user stopped the turn, not the network.
+    if (cancelState.cancelled && result.status === "error") {
+      result = { ...result, status: "cancelled" };
+    }
     const finalText = result.result?.trim() ? result.result.trim() : undefined;
+    const resumed = runIds.length > 1;
     return {
       agentId: entry.agent.agentId,
       runId: run.id,
+      runIds,
+      resumed,
+      resumeAttempts,
       status: result.status,
       endReason: result.status,
+      errorMessage:
+        result.status === "error"
+          ? notResumable
+            ? `${result.error?.message || lastError || "conexão perdida"}; retomada recusada pelo SDK: ${notResumable}`
+            : result.error?.message || lastError
+          : undefined,
+      connectionLost:
+        result.status === "error" && isTransportError(result.error?.message || lastError || ""),
       finalText,
+      streamedText: accumulated,
     };
   } catch (err) {
     if (err instanceof CursorAgentError) {
@@ -377,6 +593,7 @@ export async function runChatTurn(opts: {
     throw err;
   } finally {
     entry.run = null;
+    entry.cancelState = undefined;
   }
 }
 

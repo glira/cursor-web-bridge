@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -53,12 +54,14 @@ import {
   HISTORY_PAGE,
   historyFile,
   loadHistoryPage,
+  loadRunProgress,
   newRunRecord,
   reconcileInterruptedRunsForRoom,
   saveRunProgress,
   setRunState,
   updateHistoryConsoleLog,
   updateHistoryMessageText,
+  withSlimRuns,
   type RunRecord,
   type RunState,
   type RunStep,
@@ -262,10 +265,74 @@ function capacityBody(error: unknown): { error: string; capacity?: Capacity } | 
   return { error: error.message, capacity };
 }
 
+/** Static assets served by serveStatic (revalidated via ETag, not no-store). */
+const STATIC_ASSET_RE = /\.(?:js|css|svg|png|ico|webp|woff2?)$/i;
+const assetEtags = new Map<string, { mtimeMs: number; size: number; etag: string }>();
+
+async function assetEtag(urlPath: string): Promise<string | null> {
+  const rel = decodeURIComponent(urlPath).replace(/^\/+/, "");
+  const abs = resolve(config.publicDir, rel);
+  if (abs !== config.publicDir && !abs.startsWith(`${config.publicDir}/`)) return null;
+  let st;
+  try {
+    st = await stat(abs);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const hit = assetEtags.get(abs);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.etag;
+  const hash = createHash("sha1").update(await readFile(abs)).digest("base64url").slice(0, 16);
+  const etag = `"${hash}"`;
+  assetEtags.set(abs, { mtimeMs: st.mtimeMs, size: st.size, etag });
+  return etag;
+}
+
 app.use("*", async (c, next) => {
+  const path = new URL(c.req.url).pathname;
+  if (c.req.method === "GET" && !path.startsWith("/api/") && STATIC_ASSET_RE.test(path)) {
+    const etag = await assetEtag(path).catch(() => null);
+    if (etag) {
+      // Browser may keep the file but must revalidate: a reload costs a 304.
+      c.header("Cache-Control", "no-cache");
+      c.header("ETag", etag);
+      const ifNoneMatch = c.req.header("if-none-match") || "";
+      if (ifNoneMatch.split(",").some((v) => v.trim().replace(/^W\//, "") === etag)) {
+        return c.body(null, 304);
+      }
+      await next();
+      return;
+    }
+  }
   c.header("Cache-Control", "no-store");
   await next();
 });
+
+/** Large console events go to the browser as a short summary (full text stays in the .log). */
+const CONSOLE_SSE_MAX = 1500;
+
+export function summarizeConsoleChunk(kind: string, text: string): string {
+  if (text.length <= CONSOLE_SSE_MAX) return text;
+  if (kind.startsWith("sdk:")) {
+    try {
+      const evt = JSON.parse(text) as Record<string, unknown>;
+      const parts: string[] = [];
+      for (const key of ["type", "name", "status", "call_id"]) {
+        if (typeof evt[key] === "string" && evt[key]) parts.push(`${key}=${evt[key] as string}`);
+      }
+      const command = findStringIn(evt.args, ["command", "cmd", "script"]);
+      const path = findStringIn(evt.args, ["path", "filePath", "file_path", "target"]);
+      if (command) parts.push(`cmd=${command.slice(0, 300)}`);
+      else if (path) parts.push(`path=${path.slice(0, 300)}`);
+      const exitCode = findNumberIn(evt.result, ["exitCode", "exit_code"]);
+      if (exitCode != null) parts.push(`exit=${exitCode}`);
+      if (parts.length) return `${parts.join(" ")} … [${text.length} chars no log completo]`;
+    } catch {
+      // not JSON: fall through to plain truncation
+    }
+  }
+  return `${text.slice(0, CONSOLE_SSE_MAX)}… [${text.length} chars no log completo]`;
+}
 
 app.get("/", async (c) => {
   const file = isAuthenticated(c) ? "chat.html" : "login.html";
@@ -633,9 +700,20 @@ app.get("/api/history", requireAuth, async (c) => {
     return apiError(c, "history_before_invalid", 400);
   }
   return c.json({
-    messages: page.messages,
+    messages: withSlimRuns(page.messages),
     hasMore: page.hasMore,
   });
+});
+
+/** Full run record (files + steps) for one message, loaded when its panel opens. */
+app.get("/api/run", requireAuth, async (c) => {
+  const room = await readyRoom(c, c.req.query("room") || GENERAL_ROOM_ID);
+  if (isResponse(room)) return room;
+  const messageId = (c.req.query("messageId") || "").trim();
+  if (!messageId || !/^[\w-]+$/.test(messageId)) return apiError(c, "history_id_required", 400);
+  const progress = await loadRunProgress(room.id, messageId);
+  if (!progress) return apiError(c, "history_message_missing", 404);
+  return c.json({ messageId, run: progress.run });
 });
 
 app.post("/api/history/clear", requireAuth, async (c) => {
@@ -1002,7 +1080,9 @@ app.post("/api/chat", requireAuth, async (c) => {
     };
     const broadcastConsoleChunk = (kind: string, text: string) => {
       if (!text) return;
-      consoleBuffer.push({ kind, text });
+      // assistant/assistant-replace carry the reply itself: never summarized.
+      const live = kind === "assistant" || kind === "assistant-replace" ? text : summarizeConsoleChunk(kind, text);
+      consoleBuffer.push({ kind, text: live });
       if (!consoleFlushTimer) consoleFlushTimer = setTimeout(flushConsoleBuffer, 400);
     };
     const recordConsole = (kind: string, text: string) => {

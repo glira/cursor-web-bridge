@@ -4,6 +4,7 @@ import {
   HISTORY_PAGE,
   loadHistoryPage,
   loadRunProgress,
+  withSlimRuns,
   type HistoryMessage,
   type RunProgressFile,
 } from "./history.js";
@@ -479,7 +480,8 @@ export async function buildSnapshot(roomId: string): Promise<{
 }> {
   const room = runtime(roomId);
   const page = await loadHistoryPage(roomId, { limit: HISTORY_PAGE });
-  const messages = "error" in page ? [] : page.messages;
+  // Slim runs: file/step lists are fetched when a panel is opened.
+  const messages = "error" in page ? [] : withSlimRuns(page.messages);
   const historyHasMore = "error" in page ? false : page.hasMore;
   const activeRun = room.streamingMessageId
     ? await loadRunProgress(roomId, room.streamingMessageId)

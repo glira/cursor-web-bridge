@@ -447,6 +447,12 @@ function buildRunPanelText(run) {
       }
     }
   }
+  if (run.slim) {
+    const parts = [];
+    if (run.filesCount) parts.push(`${run.filesCount} arquivo(s)`);
+    if (run.stepsCount) parts.push(`${run.stepsCount} etapa(s)`);
+    if (parts.length) lines.push(`${parts.join(" · ")} — carregando…`);
+  }
   if (Array.isArray(run.files) && run.files.length) {
     lines.push("Arquivos:");
     for (const f of run.files) {
@@ -482,6 +488,9 @@ function syncRunPanel(messageId) {
     body.className = "run-panel-body";
     panel.appendChild(summary);
     panel.appendChild(body);
+    panel.addEventListener("toggle", () => {
+      if (panel.open) void loadFullRun(messageId);
+    });
     const foot = el.querySelector(".bubble-foot");
     if (foot) el.insertBefore(panel, foot);
     else el.appendChild(panel);
@@ -493,6 +502,36 @@ function syncRunPanel(messageId) {
   }
   const body = panel.querySelector(".run-panel-body");
   if (body) body.textContent = buildRunPanelText(run);
+}
+
+/** @type {Set<string>} */
+const runFetches = new Set();
+
+/** History/snapshot runs are slim; fetch files + steps when the panel opens. */
+async function loadFullRun(messageId) {
+  const meta = messageMeta.get(messageId);
+  if (!meta?.run?.slim || runFetches.has(messageId)) return;
+  runFetches.add(messageId);
+  try {
+    const res = await fetch(`/api/run?messageId=${encodeURIComponent(messageId)}&${roomQuery()}`);
+    if (res.status === 401) {
+      location.href = "/";
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    const current = messageMeta.get(messageId);
+    // A live run_update may have replaced the slim record meanwhile.
+    if (data?.run && current?.run?.slim) {
+      current.run = data.run;
+      messageMeta.set(messageId, current);
+      syncRunPanel(messageId);
+    }
+  } catch (err) {
+    console.warn("[ui] run details", err);
+  } finally {
+    runFetches.delete(messageId);
+  }
 }
 
 function updateBubbleMeta(messageId) {
@@ -634,7 +673,7 @@ function appendConsoleChunk(data) {
   const messageId = data?.messageId;
   if (!messageId || !data.text || !consolePanel || !consoleBody) return;
   if (consoleMessageId !== messageId) {
-    consoleBody.textContent = "";
+    clearConsoleText();
     consoleAnswerRawById.delete(messageId);
     if (consoleAnswerBody) {
       consoleAnswerBody.textContent = "";
@@ -661,19 +700,53 @@ function appendConsoleChunk(data) {
       consoleAnswerBody.scrollTop = consoleAnswerBody.scrollHeight;
     }
     if (data.kind === "assistant-replace") {
-      consoleBody.textContent += `\n[assistant-replace] ${new Date().toISOString()}\n`;
+      queueConsoleText(`\n[assistant-replace] ${new Date().toISOString()}\n`);
     }
     syncConsoleButtons(messageId);
     return;
   }
+  queueConsoleText(data.text.endsWith("\n") ? data.text : `${data.text}\n`);
+  syncConsoleButtons(messageId);
+}
+
+/** Console timeline: appended in one batch per frame, never re-copied whole. */
+const CONSOLE_MAX_CHARS = 300_000;
+const CONSOLE_KEEP_CHARS = 200_000;
+let consolePending = "";
+let consoleFrame = 0;
+let consoleChars = 0;
+
+function queueConsoleText(text) {
+  if (!text) return;
+  consolePending += text;
+  if (!consoleFrame) consoleFrame = requestAnimationFrame(flushConsoleText);
+}
+
+function flushConsoleText() {
+  consoleFrame = 0;
+  if (!consoleBody || !consolePending) return;
+  const chunk = consolePending;
+  consolePending = "";
+  // Layout is only read when the timeline is visible.
+  const visible = !consoleBody.hidden;
   const atBottom =
-    consoleBody.scrollHeight - consoleBody.scrollTop - consoleBody.clientHeight < 40;
-  consoleBody.textContent += data.text.endsWith("\n") ? data.text : `${data.text}\n`;
-  if (consoleBody.textContent.length > 300_000) {
-    consoleBody.textContent = consoleBody.textContent.slice(-200_000);
+    visible && consoleBody.scrollHeight - consoleBody.scrollTop - consoleBody.clientHeight < 40;
+  consoleBody.appendChild(document.createTextNode(chunk));
+  consoleChars += chunk.length;
+  if (consoleChars > CONSOLE_MAX_CHARS) {
+    // Rare trim (~every 100k chars) keeps the DOM bounded.
+    consoleBody.textContent = consoleBody.textContent.slice(-CONSOLE_KEEP_CHARS);
+    consoleChars = consoleBody.textContent.length;
   }
   if (atBottom) consoleBody.scrollTop = consoleBody.scrollHeight;
-  syncConsoleButtons(messageId);
+}
+
+function clearConsoleText() {
+  if (consoleFrame) cancelAnimationFrame(consoleFrame);
+  consoleFrame = 0;
+  consolePending = "";
+  consoleChars = 0;
+  if (consoleBody) consoleBody.textContent = "";
 }
 
 /** Render the finished reply as markdown inside the answer dialog. */
@@ -697,7 +770,7 @@ function resetConsolePanel() {
   consoleCapturing = false;
   consoleAnswerRawById.clear();
   if (consolePanel) consolePanel.hidden = true;
-  if (consoleBody) consoleBody.textContent = "";
+  clearConsoleText();
   if (consoleAnswerBody) {
     consoleAnswerBody.textContent = "";
     consoleAnswerBody.classList.remove("md-rendered");
@@ -712,6 +785,8 @@ consoleToggle?.addEventListener("click", () => {
   const opening = consoleBody.hidden;
   consoleBody.hidden = !opening;
   consolePanel?.classList.toggle("console-open", opening);
+  // Scroll was not tracked while hidden: land on the latest line.
+  if (opening) consoleBody.scrollTop = consoleBody.scrollHeight;
 });
 
 consoleAnswerOpen?.addEventListener("click", () => {

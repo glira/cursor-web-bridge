@@ -100,6 +100,28 @@ export type RunRecord = {
   error?: string;
 };
 
+/**
+ * Light copy of a run for history/snapshot payloads: drops the per-file and
+ * per-step lists (the bulk of the record) and keeps their counts. The full
+ * record is served on demand by GET /api/run when the panel is opened.
+ */
+export function slimRun(run: RunRecord): RunRecord & { slim: true; filesCount: number; stepsCount: number } {
+  const { files, steps, ...rest } = run;
+  return {
+    ...rest,
+    files: [],
+    steps: [],
+    slim: true,
+    filesCount: files?.length ?? 0,
+    stepsCount: steps?.length ?? 0,
+  };
+}
+
+/** New message objects with slim runs (never mutates the cached history). */
+export function withSlimRuns(messages: HistoryMessage[]): HistoryMessage[] {
+  return messages.map((m) => (m.run ? { ...m, run: slimRun(m.run) } : m));
+}
+
 export type HistoryMessage = {
   id: string;
   role: "user" | "assistant" | "system";

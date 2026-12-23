@@ -125,6 +125,9 @@ import {
 
 const app = new Hono();
 
+/** Pending "who stopped" marker per room, consumed when the turn finalizes as interrupted. */
+const stopRequests = new Map<string, { name: string; at: number }>();
+
 function isResponse(value: RoomRecord | Response): value is Response {
   return value instanceof Response;
 }
@@ -967,6 +970,8 @@ app.post("/api/chat", requireAuth, async (c) => {
   }
 
   setRoomBusy(room.id, { clientId: user.clientId, displayName: user.displayName });
+  // A marker left by a previous turn must not land on this one.
+  stopRequests.delete(room.id);
   console.log(
     `[chat] turn start room=${room.id} by=${user.displayName} clientId=${user.clientId.slice(0, 8)}…`,
   );
@@ -1590,6 +1595,13 @@ app.post("/api/chat", requireAuth, async (c) => {
           : result.errorMessage;
       }
       const finalState = mapFinalRunState(config.backend, result.status || endReasonForLog, endReasonForLog);
+      if (finalState === "interrompida") {
+        const stopper = stopRequests.get(room.id);
+        if (stopper) {
+          runRecord.stoppedBy = stopper;
+          stopRequests.delete(room.id);
+        }
+      }
       const completedAt = Date.now();
       runRecord.completedAt = completedAt;
       if (integrityMismatch) {
@@ -2068,6 +2080,7 @@ app.post("/api/turn/release", requireAuth, async (c) => {
   if (isResponse(room)) return room;
   if (config.backend === "sdk") {
     const cancelled = await cancelRoomTurn(room.id);
+    if (cancelled) stopRequests.set(room.id, { name: user.displayName, at: Date.now() });
     console.log(`[turn-release] room=${room.id} by=${user.displayName} sdk-cancelled=${cancelled}`);
     return c.json({ ok: true, released: cancelled, cancelled });
   }

@@ -130,6 +130,20 @@
       </div>
     </dialog>
 
+    <dialog id="stop-turn-dialog" class="modal">
+      <div class="modal-card">
+        <h2 data-i18n="stop.title">Stop the turn?</h2>
+        <p class="muted" data-i18n="stop.body">
+          The agent stops now. What it already did (files, commits) stays as it is, and the partial reply stays in the conversation.
+        </p>
+        <p id="stop-turn-error" class="error" hidden></p>
+        <div class="modal-actions">
+          <button id="stop-turn-cancel" type="button" class="ghost" data-i18n="stop.cancel">Keep going</button>
+          <button id="stop-turn-confirm" type="button" class="danger" data-i18n="stop.confirm">Stop turn</button>
+        </div>
+      </div>
+    </dialog>
+
     <dialog id="clear-history-dialog" class="modal">
       <div class="modal-card">
         <h2 data-i18n="clear.title">Clear room history?</h2>

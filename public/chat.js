@@ -20,6 +20,10 @@ const deleteMessageDialog = document.getElementById("delete-message-dialog");
 const deleteMessageCancel = document.getElementById("delete-message-cancel");
 const deleteMessageConfirm = document.getElementById("delete-message-confirm");
 const deleteMessageError = document.getElementById("delete-message-error");
+const stopTurnDialog = document.getElementById("stop-turn-dialog");
+const stopTurnCancel = document.getElementById("stop-turn-cancel");
+const stopTurnConfirm = document.getElementById("stop-turn-confirm");
+const stopTurnError = document.getElementById("stop-turn-error");
 const meLabel = document.getElementById("me-label");
 const presenceLabel = document.getElementById("presence-label");
 const busyLabel = document.getElementById("busy-label");
@@ -66,6 +70,8 @@ let myRole = "member";
 let currentRoom = localStorage.getItem("bridgeRoom") || "geral";
 let liveRoom = "geral";
 let canPublish = false;
+/** "sdk" | "cdp" from /api/me: SDK gets "Parar" + confirm, CDP keeps "Liberar". */
+let bridgeBackend = "";
 const publishBtn = document.getElementById("publish");
 const releaseBtn = document.getElementById("release");
 /** @type {{ id: string, title: string, status: string, statusError?: string, busy?: boolean, busyBy?: { displayName?: string } | null, removable?: boolean, sharedDeps?: boolean }[]} */
@@ -327,7 +333,14 @@ function buildMetaText(meta) {
     if (start && end) parts.push(`${start} → ${end}`);
     else if (start) parts.push(start);
     if (meta.durationMs != null) parts.push(formatDuration(meta.durationMs));
-    if (meta.status) {
+    if (meta.run?.state === "interrompida" && meta.run.stoppedBy) {
+      parts.push(
+        t("run.stoppedBy", {
+          name: meta.run.stoppedBy.name,
+          time: formatTime(meta.run.stoppedBy.at),
+        }),
+      );
+    } else if (meta.status) {
       if (meta.status === "timeout") {
         parts.push(t("meta.timeout"));
       } else {
@@ -372,6 +385,9 @@ function reconnectSummary(run) {
 }
 
 function runStateLabel(run) {
+  if (run.state === "interrompida" && run.stoppedBy) {
+    return t("run.stoppedBy", { name: run.stoppedBy.name, time: formatTime(run.stoppedBy.at) });
+  }
   const base = RUN_STATE_LABELS[run.state] || run.state || "";
   const rc = reconnectSummary(run);
   if (run.state === "reconectando" && rc.lastRetry) {
@@ -1102,6 +1118,7 @@ function setBusy(busy, by, reason = "") {
   if (!roomBusy) {
     renderActivity([]);
     stopTurnClock();
+    closeStopTurnDialog();
   }
 }
 
@@ -1415,6 +1432,7 @@ function connectEvents() {
       const data = JSON.parse(ev.data);
       setBubbleText(data.messageId, data.text || "");
       const meta = messageMeta.get(data.messageId) || { role: "assistant" };
+      meta.run = data.run || meta.run;
       meta.running = true;
       if (data.startedAt) meta.createdAt = data.startedAt;
       if (data.startedBy) meta.startedBy = data.startedBy;
@@ -1859,6 +1877,7 @@ async function ensureAuth() {
   myClientId = data.clientId;
   myDisplayName = data.displayName;
   myRole = data.role || "member";
+  bridgeBackend = data.backend || "";
   rooms = Array.isArray(data.rooms) ? data.rooms : [];
   liveRoom = data.liveRoom || firstReadyRoom(rooms);
   canPublish = Boolean(data.publish);
@@ -2179,28 +2198,74 @@ if (publishBtn) {
   });
 }
 
+/** Shared cancel call (kept body-identical to the previous direct click). */
+async function requestTurnRelease() {
+  const res = await fetch(`/api/turn/release?${roomQuery()}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ room: currentRoom }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    location.href = "/";
+    throw new Error("unauthorized");
+  }
+  if (!res.ok) throw new Error(data.error || t("chat.releaseFailed"));
+  return data;
+}
+
+function closeStopTurnDialog() {
+  if (stopTurnDialog?.open) stopTurnDialog.close();
+  if (stopTurnError) stopTurnError.hidden = true;
+}
+
 if (releaseBtn) {
   releaseBtn.addEventListener("click", async () => {
+    // SDK mode: the button stops the agent, so confirm first. CDP mode keeps
+    // the direct "Liberar" behavior (it only releases the window watch).
+    if (bridgeBackend === "sdk") {
+      releaseBtn.textContent = t("chat.stop");
+      if (stopTurnError) stopTurnError.hidden = true;
+      stopTurnConfirm.disabled = false;
+      if (stopTurnDialog && !stopTurnDialog.open) stopTurnDialog.showModal();
+      return;
+    }
     releaseBtn.disabled = true;
     try {
-      const res = await fetch(`/api/turn/release?${roomQuery()}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room: currentRoom }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        location.href = "/";
-        return;
-      }
-      if (!res.ok) throw new Error(data.error || t("chat.releaseFailed"));
+      await requestTurnRelease();
     } catch (err) {
-      appendSystem(err instanceof Error ? err.message : t("chat.releaseFailed"));
+      if (err instanceof Error && err.message !== "unauthorized") {
+        appendSystem(err.message || t("chat.releaseFailed"));
+      }
     } finally {
       releaseBtn.disabled = false;
     }
   });
 }
+
+stopTurnCancel?.addEventListener("click", () => closeStopTurnDialog());
+
+stopTurnConfirm?.addEventListener("click", async () => {
+  stopTurnConfirm.disabled = true;
+  stopTurnCancel.disabled = true;
+  if (stopTurnError) stopTurnError.hidden = true;
+  try {
+    await requestTurnRelease();
+    closeStopTurnDialog();
+  } catch (err) {
+    if (stopTurnError) {
+      stopTurnError.hidden = false;
+      stopTurnError.textContent =
+        err instanceof Error && err.message !== "unauthorized" ? err.message : t("stop.failed");
+    }
+    stopTurnConfirm.disabled = false;
+    stopTurnCancel.disabled = false;
+  }
+});
+
+stopTurnDialog?.addEventListener("click", (ev) => {
+  if (ev.target === stopTurnDialog) closeStopTurnDialog();
+});
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();

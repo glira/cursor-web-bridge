@@ -14,6 +14,7 @@ const messages: Record<UiLocale, Record<string, string>> = {
     draft_too_long: "Draft is too long.",
     path_required: "path is required.",
     agent_busy_by: "Agent is busy with {name}. Wait for the turn to finish.",
+    agent_reset_sdk_only: "A new conversation is only available in SDK mode.",
     agent_busy: "A reply is already in progress. Wait for it to finish.",
     cursor_still_working:
       "Cursor is still running the previous task. Wait for it to finish before sending another message.",
@@ -78,6 +79,7 @@ const messages: Record<UiLocale, Record<string, string>> = {
     draft_too_long: "Rascunho muito longo.",
     path_required: "Parâmetro path é obrigatório.",
     agent_busy_by: "Agente ocupado por {name}. Aguarde terminar.",
+    agent_reset_sdk_only: "Nova conversa só está disponível no modo SDK.",
     agent_busy: "Já existe uma resposta em andamento. Aguarde terminar.",
     cursor_still_working:
       "O Cursor ainda está executando a tarefa anterior. Aguarde terminar antes de enviar outra mensagem.",

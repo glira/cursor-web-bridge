@@ -21,6 +21,7 @@ import {
 } from "./auth.js";
 import {
   cancelRoomTurn,
+  resetAgentSession,
   runChatTurn,
   validateSdkModel,
   type ChatAttachmentMeta,
@@ -747,6 +748,35 @@ app.post("/api/history/clear", requireAuth, async (c) => {
     at: Date.now(),
   });
   console.log(`[history] cleared by=${user.displayName}`);
+  return c.json({ ok: true });
+});
+
+/**
+ * SDK mode: forget this room's agent so the next turn starts a fresh
+ * conversation (no accumulated context). Bridge history stays as is.
+ */
+app.post("/api/agent/reset", requireAuth, async (c) => {
+  const user = getSessionUser(c)!;
+  if (config.backend !== "sdk") return apiError(c, "agent_reset_sdk_only", 409);
+  const room = await readyRoom(c, c.req.query("room") || GENERAL_ROOM_ID);
+  if (isResponse(room)) return room;
+  if (isRoomBusy(room.id)) {
+    const by = getBusyBy(room.id);
+    return by
+      ? apiError(c, "agent_busy_by", 409, { name: by.displayName })
+      : apiError(c, "agent_busy", 409);
+  }
+  await resetAgentSession(room.id);
+  const note = {
+    id: newMessageId(),
+    role: "system" as const,
+    text: `${user.displayName} iniciou uma nova conversa com o agente. O próximo pedido começa sem o contexto anterior.`,
+    displayName: user.displayName,
+    createdAt: Date.now(),
+  };
+  await appendHistory(room.id, note).catch(() => undefined);
+  broadcast(room.id, { type: "system_message", data: note, at: note.createdAt });
+  console.log(`[agent] room=${room.id} conversation reset by=${user.displayName}`);
   return c.json({ ok: true });
 });
 

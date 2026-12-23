@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { Agent, Cursor, CursorAgentError, type SDKAgent, type SDKConnectionState } from "@cursor/sdk";
 import { config } from "./config.js";
 import { runCdpChatTurn } from "./cdp/bridge.js";
+import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
 
 export type { StreamHandlers } from "./types.js";
@@ -376,6 +377,8 @@ export async function runChatTurn(opts: {
 
   const roomId = opts.roomId || "default";
   const cwd = opts.folder || config.cursorCwd;
+  // Bridge efficiency rule lives in .cursor/rules (loaded via settingSources).
+  await installRoomRules(cwd);
   const entry = await ensureRoomAgent(roomId, cwd);
   if (entry.run) {
     throw new Error("A reply is already in progress. Wait for it to finish.");

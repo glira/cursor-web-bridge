@@ -24,6 +24,11 @@ const stopTurnDialog = document.getElementById("stop-turn-dialog");
 const stopTurnCancel = document.getElementById("stop-turn-cancel");
 const stopTurnConfirm = document.getElementById("stop-turn-confirm");
 const stopTurnError = document.getElementById("stop-turn-error");
+const newConversationBtn = document.getElementById("new-conversation");
+const newConversationDialog = document.getElementById("new-conversation-dialog");
+const newConversationCancel = document.getElementById("new-conversation-cancel");
+const newConversationConfirm = document.getElementById("new-conversation-confirm");
+const newConversationError = document.getElementById("new-conversation-error");
 const meLabel = document.getElementById("me-label");
 const presenceLabel = document.getElementById("presence-label");
 const busyLabel = document.getElementById("busy-label");
@@ -1111,6 +1116,7 @@ function setBusy(busy, by, reason = "") {
   busyByCurrent = by || null;
   sendBtn.disabled = roomBusy;
   clearHistoryBtn.disabled = roomBusy || cursorWorking;
+  if (newConversationBtn) newConversationBtn.disabled = roomBusy;
   if (releaseBtn) releaseBtn.hidden = !roomBusy;
   console.debug(
     `[ui] setBusy busy=${roomBusy} by=${by?.displayName ?? "-"} reason=${reason || "-"}`,
@@ -1883,6 +1889,7 @@ async function ensureAuth() {
   if (releaseBtn) {
     releaseBtn.textContent = t(bridgeBackend === "sdk" ? "chat.stop" : "chat.release");
   }
+  if (newConversationBtn) newConversationBtn.hidden = bridgeBackend !== "sdk";
   rooms = Array.isArray(data.rooms) ? data.rooms : [];
   liveRoom = data.liveRoom || firstReadyRoom(rooms);
   canPublish = Boolean(data.publish);
@@ -2269,6 +2276,48 @@ stopTurnConfirm?.addEventListener("click", async () => {
 
 stopTurnDialog?.addEventListener("click", (ev) => {
   if (ev.target === stopTurnDialog) closeStopTurnDialog();
+});
+
+function closeNewConversationDialog() {
+  if (newConversationDialog?.open) newConversationDialog.close();
+  if (newConversationError) newConversationError.hidden = true;
+}
+
+newConversationBtn?.addEventListener("click", () => {
+  if (roomBusy) return;
+  if (newConversationError) newConversationError.hidden = true;
+  newConversationConfirm.disabled = false;
+  newConversationCancel.disabled = false;
+  if (newConversationDialog && !newConversationDialog.open) newConversationDialog.showModal();
+});
+
+newConversationCancel?.addEventListener("click", () => closeNewConversationDialog());
+
+newConversationDialog?.addEventListener("click", (ev) => {
+  if (ev.target === newConversationDialog) closeNewConversationDialog();
+});
+
+newConversationConfirm?.addEventListener("click", async () => {
+  newConversationConfirm.disabled = true;
+  newConversationCancel.disabled = true;
+  if (newConversationError) newConversationError.hidden = true;
+  try {
+    const res = await fetch(`/api/agent/reset?${roomQuery()}`, { method: "POST" });
+    if (res.status === 401) {
+      location.href = "/";
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || t("reset.failed"));
+    closeNewConversationDialog();
+  } catch (err) {
+    if (newConversationError) {
+      newConversationError.hidden = false;
+      newConversationError.textContent = err instanceof Error ? err.message : t("reset.failed");
+    }
+    newConversationConfirm.disabled = false;
+    newConversationCancel.disabled = false;
+  }
 });
 
 form.addEventListener("submit", async (e) => {

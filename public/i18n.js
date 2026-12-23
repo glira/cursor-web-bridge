@@ -78,6 +78,13 @@ const dictionaries = {
     "ui.emptyRoom": "Shared room is ready. Typing, activity, and downloads stay in the chat.",
     "ui.roomError": "Room error",
     "ui.sendFailed": "Could not send",
+    "reset.button": "New conversation",
+    "reset.title": "Start a new conversation?",
+    "reset.body":
+      "The agent forgets the earlier context of this room. The messages here stay, and files and commits are untouched.",
+    "reset.cancel": "Cancel",
+    "reset.confirm": "New conversation",
+    "reset.failed": "Could not start a new conversation",
     "clear.button": "Clear history",
     "clear.title": "Clear room history?",
     "clear.body":
@@ -202,6 +209,13 @@ const dictionaries = {
     "ui.emptyRoom": "Sala compartilhada pronta. Digitação, atividade e downloads no fluxo do chat.",
     "ui.roomError": "Erro na sala",
     "ui.sendFailed": "Falha ao enviar",
+    "reset.button": "Nova conversa",
+    "reset.title": "Começar uma nova conversa?",
+    "reset.body":
+      "O agente esquece o contexto anterior desta sala. As mensagens daqui continuam, e arquivos e commits não mudam.",
+    "reset.cancel": "Cancelar",
+    "reset.confirm": "Nova conversa",
+    "reset.failed": "Não foi possível começar uma nova conversa",
     "clear.button": "Limpar histórico",
     "clear.title": "Limpar o histórico da sala?",
     "clear.body":

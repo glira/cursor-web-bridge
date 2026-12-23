@@ -17,6 +17,7 @@
         <span id="busy-label" class="status-pill" hidden></span>
         <span id="presence-label" class="muted presence" data-i18n-title="chat.presenceTitle" title="Who is online"></span>
         <button id="admin-open" type="button" class="ghost" hidden data-i18n="admin.open">Admin</button>
+        <button id="new-conversation" type="button" class="ghost" hidden data-i18n="reset.button">New conversation</button>
         <button id="clear-history" type="button" class="ghost" data-i18n="clear.button">
           Clear history
         </button>
@@ -140,6 +141,20 @@
         <div class="modal-actions">
           <button id="stop-turn-cancel" type="button" class="ghost" data-i18n="stop.cancel">Keep going</button>
           <button id="stop-turn-confirm" type="button" class="danger" data-i18n="stop.confirm">Stop turn</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="new-conversation-dialog" class="modal">
+      <div class="modal-card">
+        <h2 data-i18n="reset.title">Start a new conversation?</h2>
+        <p class="muted" data-i18n="reset.body">
+          The agent forgets the earlier context of this room. The messages here stay, and files and commits are untouched.
+        </p>
+        <p id="new-conversation-error" class="error" hidden></p>
+        <div class="modal-actions">
+          <button id="new-conversation-cancel" type="button" class="ghost" data-i18n="reset.cancel">Cancel</button>
+          <button id="new-conversation-confirm" type="button" data-i18n="reset.confirm">New conversation</button>
         </div>
       </div>
     </dialog>

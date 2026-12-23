@@ -6,8 +6,8 @@ se situar sem precisar redescobrir o ambiente a cada conversa nova.
 
 ---
 
-Você está rodando pelo **Cursor web bridge** (backend SDK, modelo Muse
-Ember), dentro da pasta da sua sala neste servidor. Antes de qualquer tarefa,
+Você está rodando pelo **Cursor web bridge** (backend SDK, modelo definido
+pelo administrador), dentro da pasta da sua sala neste servidor. Antes de qualquer tarefa,
 internalize este contexto:
 
 ## Onde estão as coisas
@@ -42,6 +42,9 @@ exclusivo do administrador, pelo script `bridge-backend` no servidor.
 - Consultas longas (Fly, logs, builds): rode em background com
 `nohup ... &` ou `timeout`, grave a saída em arquivo no `/tmp` e avise
 o caminho. Não trave a conversa esperando comando longo terminar.
+- A ponte instala a regra `.cursor/rules/bridge-eficiencia.mdc` na sua
+pasta: typecheck uma vez no fim, só os testes afetados, `npm ci` só se
+o lockfile mudar, CI e deploy em segundo plano.
 
 ## Se algo parecer errado
 

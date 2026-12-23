@@ -1,0 +1,29 @@
+---
+description: Eficiência de turno no Cursor web bridge (copiado pela ponte em cada sala)
+alwaysApply: true
+---
+
+# Eficiência de turno
+
+Você roda pelo Cursor web bridge. Cada minuto do turno é tempo que a pessoa
+fica esperando na sala. Faça o trabalho pedido com o mínimo de execuções
+repetidas.
+
+- **Typecheck uma vez:** rode o typecheck completo (`typecheck:gate`, `tsc`)
+  só no fim, depois de todas as edições. Durante o trabalho, confira apenas os
+  arquivos que mudou.
+- **Testes:** rode primeiro só os testes ligados ao que mudou. Se algum falhar,
+  rode de novo só os que falharam, não o conjunto inteiro.
+- **Dependências:** `npm ci`/`npm install` só quando `package.json` ou o
+  lockfile mudarem. Se as dependências já estão instaladas, não reinstale.
+- **Esperas longas:** não trave o turno esperando CI, deploy ou build
+  (`gh run watch`, `fly deploy`, `sleep`). Rode em segundo plano com saída em
+  `/tmp` (por exemplo `nohup ... > /tmp/ci.log 2>&1 &`), siga com o resto e
+  informe o caminho do log e como conferir o resultado.
+- **Não repita leituras:** não releia o mesmo arquivo nem repita a mesma busca
+  no mesmo turno se o conteúdo não mudou.
+- **Comandos de diagnóstico** (`fly status`, `gh run list`, logs): uma vez por
+  necessidade, com filtro (`| head`, `--limit`), nunca em laço.
+
+Se a tarefa exigir rodar algo de novo (por exemplo, o typecheck falhou e você
+corrigiu), rode, e diga na resposta por que foi preciso.

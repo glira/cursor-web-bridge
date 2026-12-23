@@ -1145,7 +1145,11 @@ app.post("/api/chat", requireAuth, async (c) => {
     const handleToolEvent = async (evt: ToolEventInfo) => {
       const now = evt.at || Date.now();
       runRecord.lastEventAt = now;
-      if (runRecord.state === "enviando" || runRecord.state === "recebida") {
+      if (
+        runRecord.state === "enviando" ||
+        runRecord.state === "recebida" ||
+        runRecord.state === "finalizando"
+      ) {
         setRunState(runRecord, "em_execucao");
       }
       const name = evt.name || "tool";
@@ -1341,6 +1345,9 @@ app.post("/api/chat", requireAuth, async (c) => {
             runRecord.blocks += 1;
             if (!runRecord.firstTokenAt) {
               runRecord.firstTokenAt = Date.now();
+              applyRunState("recebendo_resposta");
+            } else if (runRecord.state === "finalizando") {
+              // Model spoke again after the usage event: still working.
               applyRunState("recebendo_resposta");
             } else {
               touchExpected();

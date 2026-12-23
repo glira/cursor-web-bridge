@@ -76,10 +76,14 @@ type RunStreamOptions = {
   onText: (text: string) => void;
 };
 
-/** Forward one SDK run's stream to the bridge handlers. */
-async function consumeRunStream(run: SDKRun, o: RunStreamOptions): Promise<void> {
+/** Forward one SDK run's stream to the bridge handlers. Returns ms from the usage event to stream end. */
+async function consumeRunStream(
+  run: SDKRun,
+  o: RunStreamOptions,
+): Promise<{ usageToEndMs?: number }> {
   const h = o.handlers;
   let sawStreamEvent = false;
+  let usageAt = 0;
   const dropAt = o.dropAfterMs ? Date.now() + o.dropAfterMs : 0;
   for await (const event of run.stream()) {
     if (dropAt && Date.now() >= dropAt) {
@@ -138,6 +142,16 @@ async function consumeRunStream(run: SDKRun, o: RunStreamOptions): Promise<void>
       continue;
     }
 
+    if (event.type === "usage") {
+      // The model is done. Tell the bubble now instead of at stream end, so a
+      // long SDK close (FINISHED can lag tens of seconds) doesn't look stuck.
+      usageAt = Date.now();
+      h.onRunInfo?.({ phase: "finalizando", agentId: o.agentId, runId: run.id });
+      h.onActivity?.(["Resposta recebida, encerrando…"]);
+      h.onConsoleChunk?.({ kind: "sdk:usage", text: describeEvent(event) });
+      continue;
+    }
+
     if (event.type === "summary") {
       h.onActivity?.([`Resumo da conversa: ${event.status}${event.fallback ? " (fallback)" : ""}`]);
       h.onConsoleChunk?.({ kind: "sdk:summary", text: describeEvent(event) });
@@ -150,10 +164,11 @@ async function consumeRunStream(run: SDKRun, o: RunStreamOptions): Promise<void>
       continue;
     }
 
-    // system / user / request / usage and any future event types: keep the
-    // full payload in the console capture, never break the stream.
+    // system / user / request and any future event types: keep the full
+    // payload in the console capture, never break the stream.
     h.onConsoleChunk?.({ kind: `sdk:${event.type}`, text: describeEvent(event) });
   }
+  return { usageToEndMs: usageAt ? Date.now() - usageAt : undefined };
 }
 
 const roomAgents = new Map<string, RoomAgentEntry>();
@@ -434,8 +449,9 @@ export async function runChatTurn(opts: {
       const failAfter = testDropMs(firstRun ? 0 : resumeAttempts);
       streamedThisRun = "";
       let streamError: string | undefined;
+      let usageToEndMs: number | undefined;
       try {
-        await consumeRunStream(run, {
+        const consumed = await consumeRunStream(run, {
           handlers: opts.handlers,
           agentId: entry.agent.agentId,
           announceExecution: firstRun,
@@ -445,6 +461,7 @@ export async function runChatTurn(opts: {
             accumulated += t;
           },
         });
+        usageToEndMs = consumed.usageToEndMs;
       } catch (err) {
         // A stream that throws (instead of ending with status ERROR) is the
         // same transport loss seen from the iterator side.
@@ -459,6 +476,11 @@ export async function runChatTurn(opts: {
           agentId: entry.agent.agentId,
           runId: run.id,
         });
+        if (usageToEndMs != null) {
+          console.log(
+            `[agent] room=${roomId} run=${run.id} usage->stream-end=${usageToEndMs}ms`,
+          );
+        }
       }
 
       if (streamError && isTransportError(streamError)) {

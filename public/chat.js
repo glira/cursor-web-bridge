@@ -324,6 +324,7 @@ function buildMetaText(meta) {
       );
       if (start) parts.push(t("meta.started", { time: start }));
       if (meta.run?.state === "reconectando") parts.push(runStateLabel(meta.run));
+      else if (meta.run?.state === "finalizando") parts.push(t("meta.closing"));
       else parts.push(meta.awaitingFinal ? t("meta.awaiting") : t("meta.running"));
       if (elapsed) parts.push(elapsed);
       return parts.join(" · ");
@@ -357,7 +358,7 @@ const RUN_STATE_LABELS = {
   recebida: "Recebida pelo Cursor",
   em_execucao: "Em execução",
   recebendo_resposta: "Recebendo resposta",
-  finalizando: "Finalizando resposta",
+  finalizando: "Resposta recebida, encerrando",
   reconectando: "Reconectando ao Cursor",
   concluida: "Concluída",
   falha: "Falha",
@@ -1878,6 +1879,10 @@ async function ensureAuth() {
   myDisplayName = data.displayName;
   myRole = data.role || "member";
   bridgeBackend = data.backend || "";
+  // SDK runs can be stopped ("Parar"); CDP only releases the window watch.
+  if (releaseBtn) {
+    releaseBtn.textContent = t(bridgeBackend === "sdk" ? "chat.stop" : "chat.release");
+  }
   rooms = Array.isArray(data.rooms) ? data.rooms : [];
   liveRoom = data.liveRoom || firstReadyRoom(rooms);
   canPublish = Boolean(data.publish);
@@ -2224,7 +2229,6 @@ if (releaseBtn) {
     // SDK mode: the button stops the agent, so confirm first. CDP mode keeps
     // the direct "Liberar" behavior (it only releases the window watch).
     if (bridgeBackend === "sdk") {
-      releaseBtn.textContent = t("chat.stop");
       if (stopTurnError) stopTurnError.hidden = true;
       stopTurnConfirm.disabled = false;
       if (stopTurnDialog && !stopTurnDialog.open) stopTurnDialog.showModal();

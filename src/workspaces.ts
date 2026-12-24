@@ -163,20 +163,23 @@ async function finishWorkspace(room: RoomRecord, branch: string): Promise<void> 
     if (room.sharedDeps) {
       await symlink(join(config.cursorCwd, "node_modules"), join(room.folder, "node_modules"));
     } else {
-      const installed = await run("npm", ["ci", "--no-audit", "--no-fund"], room.folder);
+      const installed = await run("npm", ["install", "--no-audit", "--no-fund"], room.folder);
       if (installed.code !== 0) {
-        throw new Error(installed.out.trim().slice(-1500) || "npm ci failed");
+        throw new Error(installed.out.trim().slice(-1500) || "npm install failed");
       }
     }
 
-    await openCursorFolder(room.folder);
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline) {
-      if (await cursorWindowOpen(room.cdpTitle)) break;
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-    if (!(await cursorWindowOpen(room.cdpTitle))) {
-      throw new Error("a janela do Cursor não apareceu no CDP");
+    // SDK mode has no IDE window: the worktree is ready as soon as deps are in.
+    if (config.backend === "cdp") {
+      await openCursorFolder(room.folder);
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        if (await cursorWindowOpen(room.cdpTitle)) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (!(await cursorWindowOpen(room.cdpTitle))) {
+        throw new Error("a janela do Cursor não apareceu no CDP");
+      }
     }
 
     room.status = "ready";

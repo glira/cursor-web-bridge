@@ -53,7 +53,7 @@ cd "$E/bridge"
 DAEMON_MODEL=tiny DAEMON_MODEL_FALLBACKS=deepseek-flash \
 DAEMON_SOCKET="$E/daemon.sock" DAEMON_CLIENT_MODULE="$PI/bin/daemon-client.cjs" \
 BRIDGE_DATA_DIR="$E/data" ROOM=route FOLDER="$E/room" \
-PROMPT="Explique em 5 frases completas por que o céu é azul." \
+PROMPT="Pense com cuidado antes de responder: quantos números primos existem entre 1 e 600? Confira cada dezena mentalmente e responda só com o número." \
 timeout 400 npx tsx scripts/e2e/run-turn.ts 2>&1 | grep -v '^\[rules\]' | tail -30
 echo "### daemon cut-off lines"
 grep -oE "cut off at the output limit[^\"]{0,120}|stopped the response at [0-9]+ output tokens" "$E/daemon.log" | head -4

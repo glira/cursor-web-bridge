@@ -16,7 +16,7 @@ const r = await runDaemonChatTurn({
       text += c;
     },
     onStatus: (s: string) => events.push(`status ${s}`),
-    onActivity: (l: string[]) => l.length && /retomando/.test(l[0]) && events.push(`activity ${l[0]}`),
+    onActivity: (l: string[]) => l.length && /retomando|trocando/.test(l[0]) && events.push(`activity ${l[0]}`),
     onConnection: (e: { phase: string; attempt: number; reason?: string }) =>
       events.push(`conn ${e.phase} #${e.attempt} ${e.reason ?? ""}`),
     onToolEvent: (e: { name: string; status: string }) => e.status !== "running" && events.push(`tool ${e.name} ${e.status}`),
@@ -24,5 +24,5 @@ const r = await runDaemonChatTurn({
     onConsoleChunk: () => undefined,
   } as never,
 });
-console.log(JSON.stringify({ ms: Date.now() - started, status: r.status, resumeAttempts: r.resumeAttempts, runIds: r.runIds, error: r.errorMessage, events, text: text.slice(-400) }, null, 2));
+console.log(JSON.stringify({ ms: Date.now() - started, status: r.status, model: (r as { model?: string }).model, modelsUsed: (r as { modelsUsed?: string[] }).modelsUsed, resumeAttempts: r.resumeAttempts, runIds: r.runIds, error: r.errorMessage, events, text: text.slice(-400) }, null, 2));
 process.exit(0);

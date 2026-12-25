@@ -20,7 +20,8 @@ print(sum(1 for r in rooms if r.get("busy")) if isinstance(rooms,list) else (1 i
   sleep 10
 done
 echo "[$(date -Is)] idle (busy=$busy), deploying"
-sudo -u bridge git -C "$B" pull -q --ff-only || { echo "pull failed"; exit 1; }
+sudo -u bridge git -C "$B" fetch -q origin || { echo "fetch failed"; exit 1; }
+sudo -u bridge git -C "$B" checkout -q --detach origin/fix/console-canonical-answer || { echo "checkout failed"; exit 1; }
 sudo -u bridge git -C "$B" log --oneline -1
 TS=$(date +%Y%m%d%H%M%S)
 sudo -u bridge cp "$PI/bin/daemon.cjs" "$PI/backups/pre-retry-deploy-$TS.cjs"

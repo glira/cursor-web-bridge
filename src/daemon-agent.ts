@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { config } from "./config.js";
-import { daemonClient, type DaemonSessionEvent } from "./daemon-client.js";
+import { daemonClient as defaultDaemonClient, type AgentHostClient, type DaemonSessionEvent } from "./daemon-client.js";
 import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
 
@@ -19,11 +19,41 @@ type RoomTurn = {
   turnId?: string;
   abort: AbortController;
   cancelled: boolean;
+  /** Wakes a pending resume backoff when "Parar" is pressed. */
+  wake?: () => void;
 };
 
 /** Stable per bridge process; the daemon scopes attach streams by client. */
 const clientInstanceId = randomUUID();
 const activeTurns = new Map<string, RoomTurn>();
+
+// Injectable for tests; production uses the shared socket client.
+let clientFactory: () => AgentHostClient = defaultDaemonClient;
+let backoffMs: number[] = [3_000, 8_000, 15_000, 30_000, 60_000];
+function daemonClient(): AgentHostClient {
+  return clientFactory();
+}
+/** Test hook: swap the daemon client and resume backoff. */
+export function __setDaemonTestHooks(hooks: { client?: () => AgentHostClient; backoffMs?: number[] }): void {
+  if (hooks.client) clientFactory = hooks.client;
+  if (hooks.backoffMs) backoffMs = hooks.backoffMs;
+}
+
+/**
+ * Model/gateway failures worth resuming: the daemon gave up on a dropped
+ * stream, an overloaded or rate-limited gateway, or a lost socket. User stops
+ * and terminal errors (bad request, auth, unknown model) are not matched.
+ */
+const TRANSIENT_RE =
+  /stream error|INTERNAL_ERROR|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|RetriableError|ETIMEDOUT|fetch failed|terminated|network|\b50[0234]\b|overloaded|rate.?limit|\b429\b|attach stream ended/i;
+export function isTransientDaemonError(message: string | undefined): boolean {
+  return Boolean(message && TRANSIENT_RE.test(message));
+}
+
+const RESUME_PROMPT =
+  "A conexão com o modelo caiu no meio da sua resposta. Continue exatamente de onde parou, " +
+  "aproveitando os resultados de ferramentas que já obteve, sem repetir comandos já executados, " +
+  "e entregue a resposta final.";
 
 // agent.v1 enum values (from the daemon's descriptors).
 const APPROVAL_MODE_UNRESTRICTED = 1;
@@ -131,38 +161,34 @@ function describe(value: unknown): string {
   }
 }
 
-export async function runDaemonChatTurn(opts: {
+type AttemptResult = {
+  outcome: number;
+  errorMessage?: string;
+  text: string;
+  turnId?: string;
+};
+
+/**
+ * One sendMessage on the room's session, streamed until its turnSettled.
+ * The turn object stays in activeTurns across attempts (owned by the caller).
+ */
+async function runDaemonAttempt(params: {
+  turn: RoomTurn;
+  roomId: string;
   prompt: string;
   handlers: StreamHandlers;
-  roomId: string;
-  folder: string;
-}): Promise<{
-  agentId?: string;
-  runId?: string;
-  runIds?: string[];
-  status: string;
-  endReason?: string;
-  errorMessage?: string;
-  finalText?: string;
-  streamedText?: string;
-}> {
-  const { roomId, handlers: h } = opts;
-  if (activeTurns.has(roomId)) throw new Error("A reply is already in progress. Wait for it to finish.");
-  await installRoomRules(opts.folder);
+  announce: boolean;
+}): Promise<AttemptResult> {
+  const { turn, roomId, handlers: h } = params;
   const client = daemonClient();
-  const sessionId = await ensureSession(roomId, opts.folder);
-  await pushPermissions(sessionId);
-
-  const turn: RoomTurn = { sessionId, abort: new AbortController(), cancelled: false };
-  // Registered before sendMessage so "Parar" right after sending still finds it.
-  activeTurns.set(roomId, turn);
-  h.onStatus(`daemon session=${sessionId} model=${config.daemonModel}`);
-  h.onRunInfo?.({ phase: "recebida", agentId: sessionId });
+  const sessionId = turn.sessionId;
+  turn.abort = new AbortController();
+  turn.turnId = undefined;
 
   let text = "";
   let outcome = 0;
   let errorMessage: string | undefined;
-  let announced = false;
+  let announced = !params.announce;
   let resolveSettled!: () => void;
   const settled = new Promise<void>((resolve) => (resolveSettled = resolve));
   // attachSession replays the tail of earlier turns. Only events after our
@@ -265,46 +291,173 @@ export async function runDaemonChatTurn(opts: {
       sent = await client.sendMessage({
         sessionId,
         clientInstanceId,
-        text: opts.prompt,
+        text: params.prompt,
         modelId: config.daemonModel,
       });
     } catch (err) {
       resolveSent(""); // unblock the stream reader; nothing will match
-      throw err;
+      turn.abort.abort();
+      await stream.catch(() => undefined);
+      // A send that fails on the socket is resumable like a dropped stream.
+      return { outcome: 0, errorMessage: err instanceof Error ? err.message : String(err), text };
     }
     turn.turnId = sent.turnId;
     resolveSent(sent.turnId);
     console.log(`[daemon] room=${roomId} turn=${turn.turnId} sent`);
+    // "Parar" pressed before the turnId existed: interrupt it now.
+    if (turn.cancelled) void interruptCurrent(roomId, turn);
     await settled;
   } finally {
     turn.abort.abort();
     await stream.catch(() => undefined);
+  }
+  return { outcome, errorMessage, text, turnId: turn.turnId };
+}
+
+/** Sleep that "Parar" can cut short. */
+function waitOrStop(turn: RoomTurn, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      turn.wake = undefined;
+      resolve();
+    }
+    turn.wake = done;
+  });
+}
+
+export async function runDaemonChatTurn(opts: {
+  prompt: string;
+  handlers: StreamHandlers;
+  roomId: string;
+  folder: string;
+}): Promise<{
+  agentId?: string;
+  runId?: string;
+  runIds?: string[];
+  resumed?: boolean;
+  resumeAttempts?: number;
+  connectionLost?: boolean;
+  status: string;
+  endReason?: string;
+  errorMessage?: string;
+  finalText?: string;
+  streamedText?: string;
+}> {
+  const { roomId, handlers: h } = opts;
+  if (activeTurns.has(roomId)) throw new Error("A reply is already in progress. Wait for it to finish.");
+  // Registered before any await so "Parar" during setup still finds the turn.
+  const turn: RoomTurn = { sessionId: "", abort: new AbortController(), cancelled: false };
+  activeTurns.set(roomId, turn);
+
+  const maxResumes = config.daemonResumeMax;
+  const turnIds: string[] = [];
+  let text = "";
+  let resumeAttempts = 0;
+  let last: AttemptResult = { outcome: 0, text: "" };
+  let prompt = opts.prompt;
+
+  try {
+    await installRoomRules(opts.folder);
+    turn.sessionId = await ensureSession(roomId, opts.folder);
+    await pushPermissions(turn.sessionId);
+    h.onStatus(`daemon session=${turn.sessionId} model=${config.daemonModel}`);
+    h.onRunInfo?.({ phase: "recebida", agentId: turn.sessionId });
+
+    for (;;) {
+      if (turn.cancelled) break;
+      last = await runDaemonAttempt({ turn, roomId, prompt, handlers: h, announce: resumeAttempts === 0 });
+      if (last.turnId) turnIds.push(last.turnId);
+      if (last.text) {
+        // Keep attempts visually apart in the bubble (the stream already showed both).
+        text = text && !text.endsWith("\n") ? `${text}\n\n${last.text}` : text + last.text;
+      }
+
+      const failed = last.outcome !== OUTCOME_COMPLETED && last.outcome !== OUTCOME_INTERRUPTED;
+      if (!failed || turn.cancelled) break;
+      if (!isTransientDaemonError(last.errorMessage)) break;
+      if (resumeAttempts >= maxResumes) {
+        h.onConnection?.({
+          phase: "resume-gave-up",
+          attempt: resumeAttempts,
+          maxAttempts: maxResumes,
+          runId: last.turnId,
+          reason: last.errorMessage,
+        });
+        break;
+      }
+
+      resumeAttempts += 1;
+      const waitMs = backoffMs[resumeAttempts - 1] ?? backoffMs[backoffMs.length - 1] ?? 30_000;
+      console.warn(
+        `[daemon] room=${roomId} turn=${last.turnId ?? "-"} transient "${last.errorMessage}" -> resume ${resumeAttempts}/${maxResumes} in ${waitMs}ms`,
+      );
+      h.onConnection?.({
+        phase: "resume-retry",
+        attempt: resumeAttempts,
+        maxAttempts: maxResumes,
+        runId: last.turnId,
+        reason: last.errorMessage,
+      });
+      h.onConsoleChunk?.({
+        kind: "daemon:resume",
+        text: `tentativa ${resumeAttempts}/${maxResumes} em ${waitMs}ms — ${last.errorMessage ?? ""}`,
+      });
+      h.onActivity?.([`Conexão com o modelo caiu, retomando (${resumeAttempts}/${maxResumes})…`]);
+      await waitOrStop(turn, waitMs);
+      if (turn.cancelled) break;
+
+      // The daemon may have restarted and lost the session: then the
+      // continuation must carry the original request.
+      const previous = turn.sessionId;
+      try {
+        turn.sessionId = await ensureSession(roomId, opts.folder);
+        await pushPermissions(turn.sessionId);
+      } catch (err) {
+        last = { outcome: 0, text: "", errorMessage: err instanceof Error ? err.message : String(err) };
+        continue;
+      }
+      prompt =
+        turn.sessionId === previous
+          ? RESUME_PROMPT
+          : `${RESUME_PROMPT}\n\nPedido original (a sessão anterior foi perdida, refaça o necessário):\n\n${opts.prompt}`;
+      h.onConnection?.({
+        phase: "resume-started",
+        attempt: resumeAttempts,
+        maxAttempts: maxResumes,
+        runId: turn.sessionId,
+      });
+    }
+  } finally {
+    turn.wake?.();
     activeTurns.delete(roomId);
     h.onActivity?.([]);
   }
 
-  const status = turn.cancelled || outcome === OUTCOME_INTERRUPTED
+  const status = turn.cancelled || last.outcome === OUTCOME_INTERRUPTED
     ? "cancelled"
-    : outcome === OUTCOME_COMPLETED
+    : last.outcome === OUTCOME_COMPLETED
       ? "finished"
       : "error";
+  const connectionLost = status === "error" && isTransientDaemonError(last.errorMessage);
   return {
-    agentId: sessionId,
-    runId: turn.turnId,
-    runIds: turn.turnId ? [turn.turnId] : [],
+    agentId: turn.sessionId,
+    runId: turnIds[turnIds.length - 1],
+    runIds: turnIds,
+    resumed: resumeAttempts > 0,
+    resumeAttempts,
+    connectionLost,
     status,
     endReason: status,
-    errorMessage: status === "error" ? errorMessage || "turno falhou no daemon" : undefined,
+    errorMessage: status === "error" ? last.errorMessage || "turno falhou no daemon" : undefined,
     finalText: text.trim() || undefined,
     streamedText: text,
   };
 }
 
-/** "Parar": interrupt the room's running turn. */
-export async function cancelDaemonTurn(roomId: string): Promise<boolean> {
-  const turn = activeTurns.get(roomId);
-  if (!turn) return false;
-  turn.cancelled = true;
+async function interruptCurrent(roomId: string, turn: RoomTurn): Promise<boolean> {
+  if (!turn.sessionId) return false;
   try {
     await daemonClient().interruptTurn({
       sessionId: turn.sessionId,
@@ -318,6 +471,21 @@ export async function cancelDaemonTurn(roomId: string): Promise<boolean> {
     console.warn(`[daemon] room=${roomId} interrupt failed:`, err instanceof Error ? err.message : err);
     return false;
   }
+}
+
+/** "Parar": interrupt the room's running turn. */
+export async function cancelDaemonTurn(roomId: string): Promise<boolean> {
+  const turn = activeTurns.get(roomId);
+  if (!turn) return false;
+  turn.cancelled = true;
+  // Waiting to resume: no daemon turn is running, just stop the wait.
+  if (turn.wake) {
+    turn.wake();
+    console.log(`[daemon] room=${roomId} stop during resume backoff`);
+    return true;
+  }
+  if (!turn.turnId) return true; // interrupted right after sendMessage returns
+  return interruptCurrent(roomId, turn);
 }
 
 /** "Nova conversa": forget the room's session so the next turn starts fresh. */

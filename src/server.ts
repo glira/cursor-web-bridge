@@ -1655,7 +1655,7 @@ app.post("/api/chat", requireAuth, async (c) => {
       }
       if (result.status === "error" && result.errorMessage) {
         runRecord.error = result.connectionLost
-          ? `Conexão com o Cursor caiu (${result.resumeAttempts ?? 0} tentativa(s) de reconexão): ${result.errorMessage}`
+          ? `${config.backend === "daemon" ? "Conexão com o modelo caiu" : "Conexão com o Cursor caiu"} (${result.resumeAttempts ?? 0} tentativa(s) de reconexão): ${result.errorMessage}`
           : result.errorMessage;
       }
       const finalState = mapFinalRunState(config.backend, result.status || endReasonForLog, endReasonForLog);

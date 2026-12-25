@@ -394,14 +394,18 @@ function runStateLabel(run) {
   if (run.state === "interrompida" && run.stoppedBy) {
     return t("run.stoppedBy", { name: run.stoppedBy.name, time: formatTime(run.stoppedBy.at) });
   }
-  const base = RUN_STATE_LABELS[run.state] || run.state || "";
+  const daemonMode = typeof bridgeBackend !== "undefined" && bridgeBackend === "daemon";
+  const base =
+    run.state === "reconectando" && daemonMode
+      ? "Reconectando ao modelo"
+      : RUN_STATE_LABELS[run.state] || run.state || "";
   const rc = reconnectSummary(run);
   if (run.state === "reconectando" && rc.lastRetry) {
     return rc.lastRetry.source === "resumeTurn"
-      ? `${base} (tentativa ${rc.lastRetry.attempt}/3)`
+      ? `${base} (tentativa ${rc.lastRetry.attempt}/${daemonMode ? 2 : 3})`
       : `${base} (SDK, tentativa ${rc.lastRetry.attempt})`;
   }
-  if (run.state === "falha" && /Conexão com o Cursor caiu/.test(run.error || "")) {
+  if (run.state === "falha" && /Conexão com o (Cursor|modelo) caiu/.test(run.error || "")) {
     return "Falha (conexão)";
   }
   if (run.state === "concluida" && rc.total > 0) {

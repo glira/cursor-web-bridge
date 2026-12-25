@@ -56,6 +56,8 @@ export const config = {
   daemonModel: process.env.DAEMON_MODEL?.trim() || "deepseek-flash",
   // Label shown in /api/health and the UI.
   daemonModelLabel: process.env.DAEMON_MODEL_LABEL?.trim() || "DeepSeek Flash (cliproxy)",
+  // Times the bridge resumes a daemon turn that died on a transient model/gateway error.
+  daemonResumeMax: Math.max(0, Math.min(5, Number(process.env.DAEMON_RESUME_MAX ?? 2) || 0)),
   cursorApiKey: optional("CURSOR_API_KEY") || "",
   cursorCwd,
   cursorModel: process.env.CURSOR_MODEL?.trim() || "muse-ember-1.1",

@@ -46,6 +46,20 @@ Duas camadas, testadas com falha injetada (`scripts/e2e/`):
 Erros definitivos (modelo inexistente, pedido inválido) e "Parar" não são
 retomados. Teste offline: `npx tsx scripts/test-daemon-resume.ts`.
 
+## Rotas e teto de saída
+
+`mix/deepseek-flash` corta toda resposta em 6000 tokens de saída (teto fixo do
+cliproxy). Com contexto grande, o deepseek pode pensar mais que isso antes de
+escrever, e o daemon falha com "cut off at the output limit twice". Por isso a
+rota principal é `cc2/deepseek-flash` com `max_completion_tokens = 32000`
+(medido: 32000 entregues por inteiro em cc2, chutes e cc).
+
+Se uma rota bater no limite de saída ou ficar sem saldo, a ponte troca sozinha
+para a próxima de `DAEMON_MODEL_FALLBACKS` (padrão
+`deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix`) e continua na mesma
+sessão. O painel mostra "Modelo:" e as rotas tentadas nos detalhes da execução.
+O catálogo de produção é `private-inference.example.toml` (o deploy copia).
+
 ## Permissões das sessões
 
 A ponte envia, em cada turno, `approvalMode=UNRESTRICTED` e sandbox

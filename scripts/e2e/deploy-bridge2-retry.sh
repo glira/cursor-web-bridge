@@ -29,6 +29,12 @@ sudo -u bridge python3 "$B/deploy/pi-daemon/build-patch.py" "$PI/bin/daemon.cjs"
 node --check /tmp/daemon-new.cjs || { echo "node --check failed"; exit 1; }
 install -o bridge -g bridge -m 644 /tmp/daemon-new.cjs "$PI/bin/daemon.cjs" && rm -f /tmp/daemon-new.cjs
 grep -c "CD2-PI-RETRY" "$PI/bin/daemon.cjs"
+# Model catalog (routes + output caps) from the repo, with backup.
+if ! cmp -s "$B/deploy/pi-daemon/private-inference.example.toml" "$PI/private-inference.toml"; then
+  sudo -u bridge cp "$PI/private-inference.toml" "$PI/backups/private-inference-$TS.toml"
+  install -o bridge -g bridge -m 644 "$B/deploy/pi-daemon/private-inference.example.toml" "$PI/private-inference.toml"
+  echo "catalog updated: $(grep -E '^model = ' "$PI/private-inference.toml" | tr '\n' ' ')"
+fi
 systemctl restart pi-daemon && sleep 5
 systemctl restart cursor-web-bridge && sleep 8
 systemctl is-active pi-daemon cursor-web-bridge

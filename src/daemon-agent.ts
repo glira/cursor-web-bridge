@@ -46,9 +46,20 @@ export function __setDaemonTestHooks(hooks: { client?: () => AgentHostClient; ba
  * and terminal errors (bad request, auth, unknown model) are not matched.
  */
 const TRANSIENT_RE =
-  /stream error|INTERNAL_ERROR|gateway unreachable|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|RetriableError|ETIMEDOUT|fetch failed|terminated|network|\b50[0234]\b|overloaded|rate.?limit|\b429\b|attach stream ended/i;
+  /stream error|INTERNAL_ERROR|gateway unreachable|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|(?<!Non)RetriableError|ETIMEDOUT|fetch failed|terminated|network|\b50[0234]\b|overloaded|rate.?limit|\b429\b|attach stream ended/i;
 export function isTransientDaemonError(message: string | undefined): boolean {
-  return Boolean(message && TRANSIENT_RE.test(message));
+  return Boolean(message && !isRouteLimitedError(message) && TRANSIENT_RE.test(message));
+}
+
+/**
+ * The route itself cannot serve this turn: it caps output below what the
+ * model needs, or the upstream account has no credit. Retrying the same
+ * route cannot help; the next route in DAEMON_MODEL_FALLBACKS might.
+ */
+const ROUTE_LIMITED_RE =
+  /output limit|OutputTokensLimitExceeded|max output tokens|insufficient_balance|requires more credits|first_recharge_required|can only afford|quota|billing/i;
+export function isRouteLimitedError(message: string | undefined): boolean {
+  return Boolean(message && ROUTE_LIMITED_RE.test(message));
 }
 
 const RESUME_PROMPT =
@@ -177,6 +188,7 @@ async function runDaemonAttempt(params: {
   turn: RoomTurn;
   roomId: string;
   prompt: string;
+  modelId: string;
   handlers: StreamHandlers;
   announce: boolean;
 }): Promise<AttemptResult> {
@@ -293,7 +305,7 @@ async function runDaemonAttempt(params: {
         sessionId,
         clientInstanceId,
         text: params.prompt,
-        modelId: config.daemonModel,
+        modelId: params.modelId,
         // Layer 1: the daemon's own retry policy (off unless the turn asks).
         turnOptions: { enableAgentRetries: true, maxRetries: config.daemonModelRetries },
       });
@@ -342,6 +354,9 @@ export async function runDaemonChatTurn(opts: {
   resumed?: boolean;
   resumeAttempts?: number;
   connectionLost?: boolean;
+  /** Model key that produced the final attempt, and every route tried. */
+  model?: string;
+  modelsUsed?: string[];
   status: string;
   endReason?: string;
   errorMessage?: string;
@@ -360,17 +375,25 @@ export async function runDaemonChatTurn(opts: {
   let resumeAttempts = 0;
   let last: AttemptResult = { outcome: 0, text: "" };
   let prompt = opts.prompt;
+  // Route order: configured model first, then the fallbacks (no duplicates).
+  const routes = [config.daemonModel, ...config.daemonModelFallbacks.filter((m) => m !== config.daemonModel)];
+  let routeIndex = 0;
+  const modelsUsed: string[] = [];
+  let attemptNo = 0;
 
   try {
     await installRoomRules(opts.folder);
     turn.sessionId = await ensureSession(roomId, opts.folder);
     await pushPermissions(turn.sessionId);
-    h.onStatus(`daemon session=${turn.sessionId} model=${config.daemonModel}`);
+    h.onStatus(`daemon session=${turn.sessionId} model=${routes[0]}`);
     h.onRunInfo?.({ phase: "recebida", agentId: turn.sessionId });
 
     for (;;) {
       if (turn.cancelled) break;
-      last = await runDaemonAttempt({ turn, roomId, prompt, handlers: h, announce: resumeAttempts === 0 });
+      const modelId = routes[routeIndex]!;
+      if (!modelsUsed.includes(modelId)) modelsUsed.push(modelId);
+      last = await runDaemonAttempt({ turn, roomId, prompt, modelId, handlers: h, announce: attemptNo === 0 });
+      attemptNo += 1;
       if (last.turnId) turnIds.push(last.turnId);
       if (last.text) {
         // Keep attempts visually apart in the bubble (the stream already showed both).
@@ -379,6 +402,31 @@ export async function runDaemonChatTurn(opts: {
 
       const failed = last.outcome !== OUTCOME_COMPLETED && last.outcome !== OUTCOME_INTERRUPTED;
       if (!failed || turn.cancelled) break;
+
+      // Route can't serve this turn (output cap / no credit): next route, now.
+      if (isRouteLimitedError(last.errorMessage)) {
+        if (routeIndex + 1 >= routes.length) {
+          h.onConsoleChunk?.({ kind: "daemon:fallback", text: `sem rotas restantes — ${last.errorMessage ?? ""}` });
+          break;
+        }
+        const from = modelId;
+        routeIndex += 1;
+        const to = routes[routeIndex]!;
+        console.warn(`[daemon] room=${roomId} route ${from} limited "${last.errorMessage}" -> ${to}`);
+        h.onConsoleChunk?.({ kind: "daemon:fallback", text: `${from} -> ${to} — ${last.errorMessage ?? ""}` });
+        h.onActivity?.([`Rota ${from} sem saída/saldo, trocando para ${to}…`]);
+        h.onStatus(`daemon fallback model=${to}`);
+        try {
+          turn.sessionId = await ensureSession(roomId, opts.folder);
+          await pushPermissions(turn.sessionId);
+        } catch (err) {
+          last = { outcome: 0, text: "", errorMessage: err instanceof Error ? err.message : String(err) };
+          break;
+        }
+        prompt = `${RESUME_PROMPT}\n\nPedido original do usuário:\n\n${opts.prompt}`;
+        continue;
+      }
+
       if (!isTransientDaemonError(last.errorMessage)) break;
       if (resumeAttempts >= maxResumes) {
         h.onConnection?.({
@@ -445,12 +493,17 @@ export async function runDaemonChatTurn(opts: {
     agentId: turn.sessionId,
     runId: turnIds[turnIds.length - 1],
     runIds: turnIds,
-    resumed: resumeAttempts > 0,
+    resumed: resumeAttempts > 0 || modelsUsed.length > 1,
     resumeAttempts,
     connectionLost,
+    model: modelsUsed[modelsUsed.length - 1],
+    modelsUsed,
     status,
     endReason: status,
-    errorMessage: status === "error" ? last.errorMessage || "turno falhou no daemon" : undefined,
+    errorMessage:
+      status === "error"
+        ? `${last.errorMessage || "turno falhou no daemon"}${modelsUsed.length > 1 ? ` (rotas tentadas: ${modelsUsed.join(", ")})` : ""}`
+        : undefined,
     finalText: text.trim() || undefined,
     streamedText: text,
   };

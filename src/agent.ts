@@ -357,6 +357,9 @@ export async function runChatTurn(opts: {
   errorMessage?: string;
   /** Final failure was a transport loss (after all reconnection attempts). */
   connectionLost?: boolean;
+  /** daemon: model key of the final attempt and every route tried. */
+  model?: string;
+  modelsUsed?: string[];
   finalText?: string;
   /** Text streamed across all runs of the turn. */
   streamedText?: string;

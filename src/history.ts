@@ -77,6 +77,9 @@ export type RunRecord = {
   /** Every SDK run of this turn (resumeTurn starts a new one). */
   runIds?: string[];
   reconnects?: RunReconnect[];
+  /** daemon: model key that produced the reply, and every route tried. */
+  model?: string;
+  modelsUsed?: string[];
   /** Who stopped the turn ("Parar") and when; set only on interrupted runs. */
   stoppedBy?: { name: string; at: number };
   /** State to return to once a reconnection succeeds. */

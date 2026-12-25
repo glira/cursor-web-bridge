@@ -11,6 +11,8 @@ process.env.BRIDGE_PASSWORD ||= "test";
 process.env.BRIDGE_SESSION_SECRET ||= "test-secret";
 process.env.BRIDGE_DATA_DIR = mkdtempSync(join(tmpdir(), "daemon-resume-"));
 process.env.DAEMON_RESUME_MAX = "2";
+process.env.DAEMON_MODEL = "primary";
+process.env.DAEMON_MODEL_FALLBACKS = "backup1,backup2";
 
 type Settle = { outcome: number; error?: string; text?: string; holdMs?: number };
 
@@ -24,9 +26,11 @@ function fakeClient(script: Settle[]) {
     else pending.push(ev);
   };
   const sent: string[] = [];
+  const models: string[] = [];
   const interrupts: string[] = [];
   const client = {
     sent,
+    models,
     interrupts,
     async getDaemonInfo() {
       return { localLoopEnabled: true, apiSchemaRevision: "1" };
@@ -46,6 +50,7 @@ function fakeClient(script: Settle[]) {
     async sendMessage(req: Record<string, unknown>) {
       const turnId = `t${++turnSeq}`;
       sent.push(String(req.text));
+      models.push(String(req.modelId));
       const step = script.shift() ?? { outcome: 1, text: "ok" };
       setTimeout(() => {
         emit({ event: { case: "turnStarted", value: { turnId } } });
@@ -113,7 +118,7 @@ function handlers() {
 }
 
 const mod = await import("../src/daemon-agent.ts");
-const { runDaemonChatTurn, cancelDaemonTurn, isTransientDaemonError, __setDaemonTestHooks } = mod;
+const { runDaemonChatTurn, cancelDaemonTurn, isTransientDaemonError, isRouteLimitedError, __setDaemonTestHooks } = mod;
 const folder = process.env.BRIDGE_DATA_DIR!;
 
 // 0) classifier
@@ -201,6 +206,74 @@ assert.equal(isTransientDaemonError(undefined), false);
   assert.equal(r.status, "cancelled");
   assert.deepEqual(c.interrupts, ["t1"]);
   console.log("ok 5 stop while running");
+}
+
+// 6) route classifier
+const CUT =
+  "NonRetriableError: Private inference response cut off at the output limit twice (model deepseek-flash, cut off at 6000 output tokens, requested none)";
+assert.equal(isRouteLimitedError(CUT), true);
+assert.equal(isTransientDaemonError(CUT), false);
+assert.equal(isRouteLimitedError("insufficient_balance: first_recharge_required"), true);
+assert.equal(isRouteLimitedError("This request requires more credits, or fewer max_tokens"), true);
+assert.equal(isRouteLimitedError("stream error: INTERNAL_ERROR"), false);
+console.log("ok 6 route classifier");
+
+// 7) output cap on primary -> backup1 on the same session, original request carried
+{
+  const c = fakeClient([{ outcome: 3, error: CUT }, { outcome: 1, text: "feito" }]);
+  __setDaemonTestHooks({ client: () => c as never, backoffMs: [10] });
+  const { h } = handlers();
+  const r = await runDaemonChatTurn({ prompt: "diagnostico", handlers: h as never, roomId: "r7", folder });
+  assert.equal(r.status, "finished");
+  assert.deepEqual(c.models, ["primary", "backup1"]);
+  assert.match(c.sent[1], /Pedido original do usuário:\s+diagnostico$/);
+  assert.equal(r.model, "backup1");
+  assert.deepEqual(r.modelsUsed, ["primary", "backup1"]);
+  assert.equal(r.resumeAttempts, 0);
+  console.log("ok 7 output cap -> fallback route");
+}
+
+// 8) no credit on primary and backup1 -> backup2; then all exhausted -> error with routes listed
+{
+  const c = fakeClient([
+    { outcome: 3, error: "insufficient_balance" },
+    { outcome: 3, error: "requires more credits" },
+    { outcome: 3, error: CUT },
+  ]);
+  __setDaemonTestHooks({ client: () => c as never, backoffMs: [10] });
+  const { h } = handlers();
+  const r = await runDaemonChatTurn({ prompt: "x", handlers: h as never, roomId: "r8", folder });
+  assert.equal(r.status, "error");
+  assert.deepEqual(c.models, ["primary", "backup1", "backup2"]);
+  assert.match(r.errorMessage ?? "", /rotas tentadas: primary, backup1, backup2/);
+  console.log("ok 8 all routes exhausted");
+}
+
+// 9) transient on fallback route keeps that route for the resume
+{
+  const c = fakeClient([
+    { outcome: 3, error: CUT },
+    { outcome: 3, error: "stream error: INTERNAL_ERROR" },
+    { outcome: 1, text: "ok" },
+  ]);
+  __setDaemonTestHooks({ client: () => c as never, backoffMs: [10] });
+  const { h } = handlers();
+  const r = await runDaemonChatTurn({ prompt: "x", handlers: h as never, roomId: "r9", folder });
+  assert.equal(r.status, "finished");
+  assert.deepEqual(c.models, ["primary", "backup1", "backup1"]);
+  assert.equal(r.resumeAttempts, 1);
+  console.log("ok 9 transient after fallback stays on route");
+}
+
+// 10) unknown model (terminal, not route-limited) -> no switch
+{
+  const c = fakeClient([{ outcome: 3, error: "model not found" }]);
+  __setDaemonTestHooks({ client: () => c as never, backoffMs: [10] });
+  const { h } = handlers();
+  const r = await runDaemonChatTurn({ prompt: "x", handlers: h as never, roomId: "r10", folder });
+  assert.equal(r.status, "error");
+  assert.deepEqual(c.models, ["primary"]);
+  console.log("ok 10 terminal error keeps route");
 }
 
 console.log("ALL OK");

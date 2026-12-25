@@ -421,6 +421,10 @@ function buildRunPanelText(run) {
   const lines = [];
   lines.push(`Execução: ${run.runId || "—"}`);
   if (run.agentId) lines.push(`Agente: ${run.agentId}`);
+  if (run.model) {
+    const tried = Array.isArray(run.modelsUsed) && run.modelsUsed.length > 1 ? ` (rotas: ${run.modelsUsed.join(" → ")})` : "";
+    lines.push(`Modelo: ${run.model}${tried}`);
+  }
   lines.push(`Estado: ${runStateLabel(run) || "—"}`);
   if (Array.isArray(run.runIds) && run.runIds.length > 1) {
     lines.push(`Execuções do turno: ${run.runIds.join(", ")}`);

@@ -56,6 +56,12 @@ export const config = {
   daemonModel: process.env.DAEMON_MODEL?.trim() || "deepseek-flash",
   // Label shown in /api/health and the UI.
   daemonModelLabel: process.env.DAEMON_MODEL_LABEL?.trim() || "DeepSeek Flash (cliproxy)",
+  // Model keys (private-inference.toml) tried in order when the current route hits
+  // its output cap or runs out of credit.
+  daemonModelFallbacks: (process.env.DAEMON_MODEL_FALLBACKS ?? "deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
   // Daemon-side retries of a failed model call within one turn (AgentHostTurnOptions.max_retries).
   daemonModelRetries: Math.max(1, Math.min(20, Number(process.env.DAEMON_MODEL_RETRIES ?? 6) || 6)),
   // Times the bridge resumes a daemon turn that died on a transient model/gateway error.

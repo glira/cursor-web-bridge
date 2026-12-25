@@ -1,4 +1,17 @@
 # Private inference catalog for the bridge2 daemon (cliproxy, OpenAI-compatible).
+#
+# Route choice (measured 2026-12-25 on the cliproxy):
+#   mix/deepseek-flash   hard-caps every reply at 6000 output tokens, whatever
+#                        max_tokens asks for. With 100k+ context the model can
+#                        think past 6000 before writing, and the daemon fails
+#                        with "cut off at the output limit twice". Last resort.
+#   cc2/deepseek-flash   32000 tokens honored, fastest (~3s first token @96k ctx).
+#   chutes/deepseek-v4.1-flash  32000 honored, similar speed.
+#   cc/deepseek-flash    32000 honored, slower.
+#   openrouter/*, amr/*  out of credit.
+#
+# The bridge switches route on output-limit / no-credit errors following
+# DAEMON_MODEL_FALLBACKS (default: deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix).
 [model_providers.cliproxy]
 base_url = "https://cliproxy.agenteconecta.store/v1"
 api_backend = "chat_completions"
@@ -9,7 +22,32 @@ default = "deepseek-flash"
 
 [model.deepseek-flash]
 model_provider = "cliproxy"
-name = "DeepSeek Flash (cliproxy)"
+name = "DeepSeek Flash (cliproxy cc2)"
+model = "cc2/deepseek-flash"
+context_window = 1048576
+max_completion_tokens = 32000
+vision = false
+
+[model.deepseek-v41-chutes]
+model_provider = "cliproxy"
+name = "DeepSeek V4.1 Flash (cliproxy chutes)"
+model = "chutes/deepseek-v4.1-flash"
+context_window = 1000000
+max_completion_tokens = 32000
+vision = false
+
+[model.deepseek-flash-cc]
+model_provider = "cliproxy"
+name = "DeepSeek Flash (cliproxy cc)"
+model = "cc/deepseek-flash"
+context_window = 1048576
+max_completion_tokens = 32000
+vision = false
+
+[model.deepseek-flash-mix]
+model_provider = "cliproxy"
+name = "DeepSeek Flash (cliproxy mix)"
 model = "mix/deepseek-flash"
 context_window = 1048576
+max_completion_tokens = 6000
 vision = false

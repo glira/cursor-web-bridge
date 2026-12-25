@@ -119,6 +119,7 @@ const folder = process.env.BRIDGE_DATA_DIR!;
 // 0) classifier
 assert.equal(isTransientDaemonError("stream error: stream ID 219; INTERNAL_ERROR; received from peer"), true);
 assert.equal(isTransientDaemonError("RetriableError: upstream 502"), true);
+assert.equal(isTransientDaemonError("Private inference gateway unreachable: ... read ECONNRESET"), true);
 assert.equal(isTransientDaemonError("model not found"), false);
 assert.equal(isTransientDaemonError(undefined), false);
 
@@ -137,6 +138,7 @@ assert.equal(isTransientDaemonError(undefined), false);
   assert.match(r.finalText ?? "", /parte 1[\s\S]*parte 2/);
   assert.equal(c.sent[0], "pedido");
   assert.match(c.sent[1], /conexão com o modelo caiu/i);
+  assert.match(c.sent[1], /Pedido original do usuário:\s+pedido$/);
   assert.ok(events.includes("conn:resume-retry:1") && events.includes("conn:resume-started:1"));
   console.log("ok 1 transient -> resumed");
 }

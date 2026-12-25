@@ -402,7 +402,9 @@ function runStateLabel(run) {
   const rc = reconnectSummary(run);
   if (run.state === "reconectando" && rc.lastRetry) {
     return rc.lastRetry.source === "resumeTurn"
-      ? `${base} (tentativa ${rc.lastRetry.attempt}/${daemonMode ? 2 : 3})`
+      ? daemonMode
+        ? `${base} (tentativa ${rc.lastRetry.attempt})`
+        : `${base} (tentativa ${rc.lastRetry.attempt}/3)`
       : `${base} (SDK, tentativa ${rc.lastRetry.attempt})`;
   }
   if (run.state === "falha" && /Conexão com o (Cursor|modelo) caiu/.test(run.error || "")) {

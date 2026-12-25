@@ -29,7 +29,8 @@ const activeTurns = new Map<string, RoomTurn>();
 
 // Injectable for tests; production uses the shared socket client.
 let clientFactory: () => AgentHostClient = defaultDaemonClient;
-let backoffMs: number[] = [3_000, 8_000, 15_000, 30_000, 60_000];
+// Bridge-level resume waits (the daemon's own retries are fast and short).
+let backoffMs: number[] = [5_000, 15_000, 30_000, 45_000, 60_000];
 function daemonClient(): AgentHostClient {
   return clientFactory();
 }
@@ -45,15 +46,15 @@ export function __setDaemonTestHooks(hooks: { client?: () => AgentHostClient; ba
  * and terminal errors (bad request, auth, unknown model) are not matched.
  */
 const TRANSIENT_RE =
-  /stream error|INTERNAL_ERROR|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|RetriableError|ETIMEDOUT|fetch failed|terminated|network|\b50[0234]\b|overloaded|rate.?limit|\b429\b|attach stream ended/i;
+  /stream error|INTERNAL_ERROR|gateway unreachable|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|RetriableError|ETIMEDOUT|fetch failed|terminated|network|\b50[0234]\b|overloaded|rate.?limit|\b429\b|attach stream ended/i;
 export function isTransientDaemonError(message: string | undefined): boolean {
   return Boolean(message && TRANSIENT_RE.test(message));
 }
 
 const RESUME_PROMPT =
-  "A conexão com o modelo caiu no meio da sua resposta. Continue exatamente de onde parou, " +
-  "aproveitando os resultados de ferramentas que já obteve, sem repetir comandos já executados, " +
-  "e entregue a resposta final.";
+  "A conexão com o modelo caiu no meio da sua resposta ao pedido abaixo. Continue de onde parou: " +
+  "se já houver resultados de ferramentas desse pedido nesta conversa, aproveite-os e não repita " +
+  "comandos já executados; senão, faça o pedido normalmente. Entregue a resposta final completa.";
 
 // agent.v1 enum values (from the daemon's descriptors).
 const APPROVAL_MODE_UNRESTRICTED = 1;
@@ -293,6 +294,8 @@ async function runDaemonAttempt(params: {
         clientInstanceId,
         text: params.prompt,
         modelId: config.daemonModel,
+        // Layer 1: the daemon's own retry policy (off unless the turn asks).
+        turnOptions: { enableAgentRetries: true, maxRetries: config.daemonModelRetries },
       });
     } catch (err) {
       resolveSent(""); // unblock the stream reader; nothing will match
@@ -408,9 +411,9 @@ export async function runDaemonChatTurn(opts: {
       await waitOrStop(turn, waitMs);
       if (turn.cancelled) break;
 
-      // The daemon may have restarted and lost the session: then the
-      // continuation must carry the original request.
-      const previous = turn.sessionId;
+      // A failed daemon turn does not keep its user message in the session
+      // history (verified e2e), so the continuation always carries the
+      // original request; tool results that did persist are reused.
       try {
         turn.sessionId = await ensureSession(roomId, opts.folder);
         await pushPermissions(turn.sessionId);
@@ -418,10 +421,7 @@ export async function runDaemonChatTurn(opts: {
         last = { outcome: 0, text: "", errorMessage: err instanceof Error ? err.message : String(err) };
         continue;
       }
-      prompt =
-        turn.sessionId === previous
-          ? RESUME_PROMPT
-          : `${RESUME_PROMPT}\n\nPedido original (a sessão anterior foi perdida, refaça o necessário):\n\n${opts.prompt}`;
+      prompt = `${RESUME_PROMPT}\n\nPedido original do usuário:\n\n${opts.prompt}`;
       h.onConnection?.({
         phase: "resume-started",
         attempt: resumeAttempts,

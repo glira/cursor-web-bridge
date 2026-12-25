@@ -27,6 +27,25 @@ OpenAI-compatível (o cliproxy). Nenhuma chamada vai para a Cursor.
 O marcador `/*[CD2-PI-LOCAL]*/` identifica o trecho. Para refazer a partir do
 original: `python3 build-patch.py <daemon original> bin/daemon.cjs`.
 
+## Quedas do gateway (cliproxy)
+
+Duas camadas, testadas com falha injetada (`scripts/e2e/`):
+
+1. **Daemon**: cada `sendMessage` envia `turnOptions.enableAgentRetries=true` e
+   `maxRetries=DAEMON_MODEL_RETRIES` (padrão 6). O daemon refaz a chamada ao
+   modelo sozinho quando o stream cai (`decision=RETRY` no log). O patch
+   `/*[CD2-PI-RETRY]*/` do `build-patch.py` liga o mesmo padrão no bundle, como
+   reserva.
+2. **Ponte**: se o turno ainda assim terminar com erro de conexão
+   (`gateway unreachable`, `stream error`, `ECONNRESET`…), a ponte espera
+   (5s, 15s, 30s) e manda na mesma sessão um pedido de continuação com o pedido
+   original, até `DAEMON_RESUME_MAX` vezes (padrão 3). As ferramentas que já
+   rodaram ficam na sessão e são aproveitadas. O painel mostra
+   "Reconectando ao modelo" e o histórico guarda as retomadas.
+
+Erros definitivos (modelo inexistente, pedido inválido) e "Parar" não são
+retomados. Teste offline: `npx tsx scripts/test-daemon-resume.ts`.
+
 ## Permissões das sessões
 
 A ponte envia, em cada turno, `approvalMode=UNRESTRICTED` e sandbox

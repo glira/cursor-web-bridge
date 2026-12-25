@@ -56,8 +56,10 @@ export const config = {
   daemonModel: process.env.DAEMON_MODEL?.trim() || "deepseek-flash",
   // Label shown in /api/health and the UI.
   daemonModelLabel: process.env.DAEMON_MODEL_LABEL?.trim() || "DeepSeek Flash (cliproxy)",
+  // Daemon-side retries of a failed model call within one turn (AgentHostTurnOptions.max_retries).
+  daemonModelRetries: Math.max(1, Math.min(20, Number(process.env.DAEMON_MODEL_RETRIES ?? 6) || 6)),
   // Times the bridge resumes a daemon turn that died on a transient model/gateway error.
-  daemonResumeMax: Math.max(0, Math.min(5, Number(process.env.DAEMON_RESUME_MAX ?? 2) || 0)),
+  daemonResumeMax: Math.max(0, Math.min(5, Number(process.env.DAEMON_RESUME_MAX ?? 3) || 0)),
   cursorApiKey: optional("CURSOR_API_KEY") || "",
   cursorCwd,
   cursorModel: process.env.CURSOR_MODEL?.trim() || "muse-ember-1.1",

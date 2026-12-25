@@ -1,0 +1,15 @@
+# Private inference catalog for the bridge2 daemon (cliproxy, OpenAI-compatible).
+[model_providers.cliproxy]
+base_url = "https://cliproxy.agenteconecta.store/v1"
+api_backend = "chat_completions"
+env_key = "CLIPROXY_API_KEY"
+
+[models]
+default = "deepseek-flash"
+
+[model.deepseek-flash]
+model_provider = "cliproxy"
+name = "DeepSeek Flash (cliproxy)"
+model = "mix/deepseek-flash"
+context_window = 1048576
+vision = false

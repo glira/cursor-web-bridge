@@ -27,6 +27,7 @@ import {
   type ChatAttachmentMeta,
   type ChatImage,
 } from "./agent.js";
+import { checkDaemon } from "./daemon-client.js";
 import { checkCdpHealth, clickDecision, cursorWindowOpen, inspectCursorWindow, requestTurnRelease, tailConsoleAfterTurn } from "./cdp/bridge.js";
 import {
   clearConsoles,
@@ -569,6 +570,30 @@ app.get("/api/health", async (c) => {
     );
   }
 
+  if (config.backend === "daemon") {
+    const daemon = await checkDaemon();
+    const rooms = await listRooms().catch(() => []);
+    const ok = daemon.ok && diskOk;
+    return c.json(
+      {
+        ok,
+        backend: "daemon",
+        cwd: config.cursorCwd,
+        model: config.daemonModel,
+        modelLabel: config.daemonModelLabel,
+        daemon,
+        rooms: rooms.map((room) => ({
+          id: room.id,
+          title: room.cdpTitle,
+          status: room.status,
+          busy: isRoomBusy(room.id),
+        })),
+        diskFreeMb: freeMb,
+      },
+      ok ? 200 : 503,
+    );
+  }
+
   const ok = Boolean(config.cursorApiKey) && diskOk;
   const rooms = await listRooms().catch(() => []);
   return c.json(
@@ -757,7 +782,9 @@ app.post("/api/history/clear", requireAuth, async (c) => {
  */
 app.post("/api/agent/reset", requireAuth, async (c) => {
   const user = getSessionUser(c)!;
-  if (config.backend !== "sdk") return apiError(c, "agent_reset_sdk_only", 409);
+  if (config.backend !== "sdk" && config.backend !== "daemon") {
+    return apiError(c, "agent_reset_sdk_only", 409);
+  }
   const room = await readyRoom(c, c.req.query("room") || GENERAL_ROOM_ID);
   if (isResponse(room)) return room;
   if (isRoomBusy(room.id)) {
@@ -2115,7 +2142,7 @@ app.post("/api/turn/release", requireAuth, async (c) => {
   const user = getSessionUser(c)!;
   const room = await readyRoom(c, (c.req.query("room") || "").trim() || GENERAL_ROOM_ID);
   if (isResponse(room)) return room;
-  if (config.backend === "sdk") {
+  if (config.backend === "sdk" || config.backend === "daemon") {
     const cancelled = await cancelRoomTurn(room.id);
     if (cancelled) stopRequests.set(room.id, { name: user.displayName, at: Date.now() });
     console.log(`[turn-release] room=${room.id} by=${user.displayName} sdk-cancelled=${cancelled}`);
@@ -2295,6 +2322,15 @@ async function main(): Promise<void> {
   console.log(`[bridge] backend -> ${config.backend}`);
   if (config.backend === "cdp") {
     console.log(`[bridge] cdp -> ${config.cursorCdpUrl}`);
+  } else if (config.backend === "daemon") {
+    // Fail loud before serving: the daemon must answer and run the local loop.
+    const daemon = await checkDaemon();
+    if (!daemon.ok) {
+      throw new Error(
+        `[bridge] daemon not ready on ${config.daemonSocket}: ${daemon.error ?? "local loop disabled"}`,
+      );
+    }
+    console.log(`[bridge] daemon -> ${config.daemonSocket} model=${config.daemonModel}`);
   } else {
     // Fail loud before serving: an SDK instance with an unavailable model
     // must not start (and never silently fall back to another model).

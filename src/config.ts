@@ -35,7 +35,7 @@ function parseModelParams(raw?: string): Array<{ id: string; value: string }> {
 }
 
 const backendRaw = (process.env.BRIDGE_BACKEND || "cdp").trim().toLowerCase();
-const backend = backendRaw === "sdk" ? "sdk" : "cdp";
+const backend = backendRaw === "sdk" ? "sdk" : backendRaw === "daemon" ? "daemon" : "cdp";
 
 const cursorCwd = resolve(process.env.CURSOR_CWD || process.cwd());
 const dataDir = resolve(process.env.BRIDGE_DATA_DIR?.trim() || resolve(rootDir, "data"));
@@ -46,7 +46,16 @@ export const config = {
   bindHost: process.env.BIND_HOST?.trim() || "0.0.0.0",
   bridgePassword: required("BRIDGE_PASSWORD"),
   sessionSecret: required("BRIDGE_SESSION_SECRET"),
-  backend: backend as "cdp" | "sdk",
+  backend: backend as "cdp" | "sdk" | "daemon",
+  // backend=daemon: agent-host daemon (private inference via an OpenAI-compatible gateway).
+  daemonSocket: process.env.DAEMON_SOCKET?.trim() || "/home/bridge/pi-daemon/daemon.sock",
+  // Client module generated from the daemon bundle (scripts/make-daemon-client.mjs).
+  daemonClientModule:
+    process.env.DAEMON_CLIENT_MODULE?.trim() || "/home/bridge/pi-daemon/bin/daemon-client.cjs",
+  // Model key from private-inference.toml ([model.<key>]).
+  daemonModel: process.env.DAEMON_MODEL?.trim() || "deepseek-flash",
+  // Label shown in /api/health and the UI.
+  daemonModelLabel: process.env.DAEMON_MODEL_LABEL?.trim() || "DeepSeek Flash (cliproxy)",
   cursorApiKey: optional("CURSOR_API_KEY") || "",
   cursorCwd,
   cursorModel: process.env.CURSOR_MODEL?.trim() || "muse-ember-1.1",

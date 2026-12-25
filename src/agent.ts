@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { Agent, Cursor, CursorAgentError, type SDKAgent, type SDKConnectionState } from "@cursor/sdk";
 import { config } from "./config.js";
 import { runCdpChatTurn } from "./cdp/bridge.js";
+import { cancelDaemonTurn, resetDaemonSession, runDaemonChatTurn } from "./daemon-agent.js";
 import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
 
@@ -312,6 +313,7 @@ function describeEvent(evt: unknown): string {
 
 /** Cancel the active SDK run of a room (the "Liberar" button in SDK mode). */
 export async function cancelRoomTurn(roomId: string): Promise<boolean> {
+  if (config.backend === "daemon") return cancelDaemonTurn(roomId);
   const entry = roomAgents.get(roomId);
   if (entry?.cancelState) entry.cancelState.cancelled = true;
   const run = entry?.run;
@@ -372,6 +374,18 @@ export async function runChatTurn(opts: {
       target: opts.target,
       handlers: opts.handlers,
       reopenWindow: opts.reopenWindow,
+    });
+  }
+
+  if (config.backend === "daemon") {
+    const prompt = buildPrompt(opts.text, opts.attachments);
+    if (!prompt.trim()) throw new Error("Send text and/or a file.");
+    if (opts.images.length > 0) opts.handlers.onStatus("daemon: images ignored in this mode");
+    return await runDaemonChatTurn({
+      prompt,
+      handlers: opts.handlers,
+      roomId: opts.roomId || "default",
+      folder: opts.folder || config.cursorCwd,
     });
   }
 
@@ -623,6 +637,10 @@ export async function runChatTurn(opts: {
 }
 
 export async function resetAgentSession(roomId?: string): Promise<void> {
+  if (config.backend === "daemon") {
+    if (roomId) await resetDaemonSession(roomId);
+    return;
+  }
   const targets = roomId ? [roomId] : [...roomAgents.keys()];
   for (const id of targets) {
     const entry = roomAgents.get(id);

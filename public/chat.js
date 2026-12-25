@@ -1885,11 +1885,12 @@ async function ensureAuth() {
   myDisplayName = data.displayName;
   myRole = data.role || "member";
   bridgeBackend = data.backend || "";
-  // SDK runs can be stopped ("Parar"); CDP only releases the window watch.
+  // Agent runs (SDK or daemon) can be stopped ("Parar"); CDP only releases the window watch.
+  const agentBackend = bridgeBackend === "sdk" || bridgeBackend === "daemon";
   if (releaseBtn) {
-    releaseBtn.textContent = t(bridgeBackend === "sdk" ? "chat.stop" : "chat.release");
+    releaseBtn.textContent = t(agentBackend ? "chat.stop" : "chat.release");
   }
-  if (newConversationBtn) newConversationBtn.hidden = bridgeBackend !== "sdk";
+  if (newConversationBtn) newConversationBtn.hidden = !agentBackend;
   rooms = Array.isArray(data.rooms) ? data.rooms : [];
   liveRoom = data.liveRoom || firstReadyRoom(rooms);
   canPublish = Boolean(data.publish);
@@ -2235,7 +2236,7 @@ if (releaseBtn) {
   releaseBtn.addEventListener("click", async () => {
     // SDK mode: the button stops the agent, so confirm first. CDP mode keeps
     // the direct "Liberar" behavior (it only releases the window watch).
-    if (bridgeBackend === "sdk") {
+    if (bridgeBackend === "sdk" || bridgeBackend === "daemon") {
       if (stopTurnError) stopTurnError.hidden = true;
       stopTurnConfirm.disabled = false;
       if (stopTurnDialog && !stopTurnDialog.open) stopTurnDialog.showModal();

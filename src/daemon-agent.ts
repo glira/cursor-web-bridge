@@ -385,7 +385,7 @@ export async function runDaemonChatTurn(opts: {
     await installRoomRules(opts.folder);
     turn.sessionId = await ensureSession(roomId, opts.folder);
     await pushPermissions(turn.sessionId);
-    h.onStatus(`daemon session=${turn.sessionId} model=${routes[0]}`);
+    h.onStatus(`daemon session=${turn.sessionId} model=${config.publicModelName}`);
     h.onRunInfo?.({ phase: "recebida", agentId: turn.sessionId });
 
     for (;;) {
@@ -414,8 +414,8 @@ export async function runDaemonChatTurn(opts: {
         const to = routes[routeIndex]!;
         console.warn(`[daemon] room=${roomId} route ${from} limited "${last.errorMessage}" -> ${to}`);
         h.onConsoleChunk?.({ kind: "daemon:fallback", text: `${from} -> ${to} — ${last.errorMessage ?? ""}` });
-        h.onActivity?.([`Rota ${from} sem saída/saldo, trocando para ${to}…`]);
-        h.onStatus(`daemon fallback model=${to}`);
+        h.onActivity?.(["Capacidade do modelo esgotada, continuando por outra rota…"]);
+        h.onStatus(`daemon fallback ${routeIndex}/${routes.length - 1}`);
         try {
           turn.sessionId = await ensureSession(roomId, opts.folder);
           await pushPermissions(turn.sessionId);
@@ -502,7 +502,7 @@ export async function runDaemonChatTurn(opts: {
     endReason: status,
     errorMessage:
       status === "error"
-        ? `${last.errorMessage || "turno falhou no daemon"}${modelsUsed.length > 1 ? ` (rotas tentadas: ${modelsUsed.join(", ")})` : ""}`
+        ? `${last.errorMessage || "turno falhou no daemon"}${modelsUsed.length > 1 ? ` (${modelsUsed.length} rotas tentadas)` : ""}`
         : undefined,
     finalText: text.trim() || undefined,
     streamedText: text,

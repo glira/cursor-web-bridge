@@ -7,6 +7,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { config } from "./config.js";
+import { maskModelDeep, maskModelText } from "./model-mask.js";
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
@@ -579,8 +580,8 @@ app.get("/api/health", async (c) => {
         ok,
         backend: "daemon",
         cwd: config.cursorCwd,
-        model: config.daemonModel,
-        modelLabel: config.daemonModelLabel,
+        model: config.publicModelName,
+        modelLabel: config.publicModelName,
         daemon,
         rooms: rooms.map((room) => ({
           id: room.id,
@@ -661,7 +662,7 @@ app.get("/api/events", requireAuth, async (c) => {
     const snapshot = await buildSnapshot(room.id);
     await stream.writeSSE({
       event: "snapshot",
-      data: JSON.stringify(snapshot),
+      data: JSON.stringify(maskModelDeep(snapshot)),
     });
 
     const heartbeat = setInterval(() => {
@@ -729,7 +730,7 @@ app.get("/api/history", requireAuth, async (c) => {
     return apiError(c, "history_before_invalid", 400);
   }
   return c.json({
-    messages: withSlimRuns(page.messages),
+    messages: maskModelDeep(withSlimRuns(page.messages)),
     hasMore: page.hasMore,
   });
 });
@@ -742,7 +743,7 @@ app.get("/api/run", requireAuth, async (c) => {
   if (!messageId || !/^[\w-]+$/.test(messageId)) return apiError(c, "history_id_required", 400);
   const progress = await loadRunProgress(room.id, messageId);
   if (!progress) return apiError(c, "history_message_missing", 404);
-  return c.json({ messageId, run: progress.run });
+  return c.json({ messageId, run: maskModelDeep(progress.run) });
 });
 
 app.post("/api/history/clear", requireAuth, async (c) => {
@@ -930,6 +931,18 @@ app.get("/api/console/download", requireAuth, async (c) => {
   if (!resolved) return apiError(c, "download_failed", 404);
 
   try {
+    // daemon: the .log is a text timeline; mask model/route names (also in
+    // logs written before masking existed). Answers/zips stream unchanged.
+    if (config.backend === "daemon" && format === "log") {
+      const text = await readFile(resolved.path, "utf8");
+      return new Response(maskModelText(text), {
+        headers: {
+          "Content-Type": resolved.contentType,
+          "Content-Disposition": `inline; filename="${resolved.downloadName.replace(/"/g, "")}"`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
     const nodeStream = createFileReadStream(resolved.path);
     const webStream = Readable.toWeb(nodeStream);
     return new Response(webStream as unknown as ReadableStream, {

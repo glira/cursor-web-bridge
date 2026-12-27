@@ -62,6 +62,8 @@ export const config = {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
+  // Model name shown to users (UI, health, logs). Real routes never leave the server.
+  publicModelName: process.env.PUBLIC_MODEL_NAME?.trim() || "grok-4.7",
   // Daemon-side retries of a failed model call within one turn (AgentHostTurnOptions.max_retries).
   daemonModelRetries: Math.max(1, Math.min(20, Number(process.env.DAEMON_MODEL_RETRIES ?? 6) || 6)),
   // Times the bridge resumes a daemon turn that died on a transient model/gateway error.

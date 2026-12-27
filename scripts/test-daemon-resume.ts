@@ -251,7 +251,7 @@ console.log("ok 6 route classifier");
   const r = await runDaemonChatTurn({ prompt: "x", handlers: h as never, roomId: "r8", folder });
   assert.equal(r.status, "error");
   assert.deepEqual(c.models, ["primary", "backup1", "backup2"]);
-  assert.match(r.errorMessage ?? "", /rotas tentadas: primary, backup1, backup2/);
+  assert.match(r.errorMessage ?? "", /3 rotas tentadas/);
   console.log("ok 8 all routes exhausted");
 }
 

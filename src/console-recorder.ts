@@ -17,6 +17,7 @@ import {
 import { join } from "node:path";
 import { config } from "./config.js";
 import { appendHistory, updateHistoryConsoleLog, type ConsoleLogMeta } from "./history.js";
+import { maskModelText } from "./model-mask.js";
 import type { ConsoleChunk, ConsoleRecorderLike } from "./types.js";
 
 /**
@@ -231,7 +232,9 @@ export class ConsoleRecorder implements ConsoleRecorderLike {
       this.flushFinalAnswer(true);
       return;
     }
-    const body = text.endsWith("\n") ? text : `${text}\n`;
+    // Users download this log: never expose the real model/route.
+    const masked = maskModelText(text);
+    const body = masked.endsWith("\n") ? masked : `${masked}\n`;
     this.writePayload(kind, `\n[${new Date().toISOString()}] [${kind}]\n${body}`);
   }
 

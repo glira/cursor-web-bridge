@@ -8,6 +8,7 @@ import {
   type HistoryMessage,
   type RunProgressFile,
 } from "./history.js";
+import { maskModelDeep } from "./model-mask.js";
 import type { PendingDecision } from "./types.js";
 
 export type { PendingDecision } from "./types.js";
@@ -44,6 +45,20 @@ export type RoomEvent = {
   data: unknown;
   at: number;
 };
+
+/** Metadata events that may mention the real model/route (never the reply text). */
+const MASKED_EVENTS = new Set<RoomEventType>([
+  "status",
+  "agent_activity",
+  "run_update",
+  "console_chunk",
+  "console_updated",
+  "room_error",
+  "snapshot",
+]);
+function maskEvent(event: RoomEvent): RoomEvent {
+  return MASKED_EVENTS.has(event.type) ? { ...event, data: maskModelDeep(event.data) } : event;
+}
 
 export type PresenceMember = {
   clientId: string;
@@ -298,8 +313,9 @@ export function clearPendingDecision(
   }
 }
 
-export function broadcast(roomId: string, event: RoomEvent): void {
+export function broadcast(roomId: string, rawEvent: RoomEvent): void {
   const room = runtime(roomId);
+  const event = maskEvent(rawEvent);
   if (
     event.type !== "assistant_token" &&
     event.type !== "composer_draft" &&
@@ -322,7 +338,8 @@ export function broadcast(roomId: string, event: RoomEvent): void {
   }
 }
 
-function broadcastGlobal(event: RoomEvent): void {
+function broadcastGlobal(rawEvent: RoomEvent): void {
+  const event = maskEvent(rawEvent);
   for (const sub of allSubscribers()) {
     try {
       sub.send(event);
@@ -335,7 +352,8 @@ function broadcastGlobal(event: RoomEvent): void {
   }
 }
 
-export function sendToClient(clientId: string, event: RoomEvent): number {
+export function sendToClient(clientId: string, rawEvent: RoomEvent): number {
+  const event = maskEvent(rawEvent);
   let n = 0;
   for (const sub of allSubscribers()) {
     if (sub.clientId !== clientId) continue;

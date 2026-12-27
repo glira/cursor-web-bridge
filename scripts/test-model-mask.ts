@@ -29,4 +29,29 @@ assert.equal("modelsUsed" in run, false);
 assert.doesNotMatch(String(run.error), /deepseek|cc2/);
 // Plain text untouched
 assert.equal(maskModelText("A branch atual é ws/savio e existem 322 arquivos."), "A branch atual é ws/savio e existem 322 arquivos.");
+// assistant_done (the live event that leaked "Modelo: deepseek-flash")
+const { broadcast, subscribe } = (await import("../src/room.ts")) as unknown as {
+  broadcast: (roomId: string, ev: { type: string; data: unknown; at: number }) => void;
+  subscribe?: unknown;
+};
+void subscribe;
+const roomMod = (await import("../src/room.ts")) as Record<string, unknown>;
+const maskFn = (roomMod as { __maskEventForTest?: (e: unknown) => unknown }).__maskEventForTest;
+assert.ok(maskFn, "__maskEventForTest export missing");
+const done = maskFn!({
+  type: "assistant_done",
+  at: 1,
+  data: {
+    message: { id: "m1", text: "Use deepseek-flash em ws/savio", run: { model: "deepseek-flash", modelsUsed: ["deepseek-flash"], error: "amr2/deepseek-v4.1-flash 429" } },
+    result: { model: "deepseek-flash", modelsUsed: ["deepseek-flash", "deepseek-v41-chutes"], finalText: "Use deepseek-flash em ws/savio", status: "finished" },
+  },
+}) as { data: { message: { text: string; run: Record<string, unknown> }; result: Record<string, unknown> } };
+assert.equal(done.data.message.run.model, "grok-4.7");
+assert.equal("modelsUsed" in done.data.message.run, false);
+assert.doesNotMatch(String(done.data.message.run.error), /deepseek|amr2/);
+assert.equal(done.data.result.model, "grok-4.7");
+assert.equal("modelsUsed" in done.data.result, false);
+// The reply text itself is the agent's answer: untouched.
+assert.equal(done.data.message.text, "Use deepseek-flash em ws/savio");
+void broadcast;
 console.log("MASK OK");

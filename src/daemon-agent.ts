@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { config } from "./config.js";
 import { daemonClient as defaultDaemonClient, type AgentHostClient, type DaemonSessionEvent } from "./daemon-client.js";
+import { maskModelText } from "./model-mask.js";
 import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
 
@@ -502,7 +503,9 @@ export async function runDaemonChatTurn(opts: {
     endReason: status,
     errorMessage:
       status === "error"
-        ? `${last.errorMessage || "turno falhou no daemon"}${modelsUsed.length > 1 ? ` (${modelsUsed.length} rotas tentadas)` : ""}`
+        ? maskModelText(
+            `${last.errorMessage || "turno falhou no daemon"}${modelsUsed.length > 1 ? ` (${modelsUsed.length} rotas tentadas)` : ""}`,
+          )
         : undefined,
     finalText: text.trim() || undefined,
     streamedText: text,

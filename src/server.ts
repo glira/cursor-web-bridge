@@ -1648,8 +1648,13 @@ app.post("/api/chat", requireAuth, async (c) => {
       // --- Run finalization: state, integrity inputs, mentioned files ---
       runRecord.agentId = result.agentId ?? runRecord.agentId;
       runRecord.runId = result.runId ?? runRecord.runId;
-      if (result.model) runRecord.model = result.model;
-      if (result.modelsUsed?.length) runRecord.modelsUsed = result.modelsUsed;
+      // Users only ever see the cosmetic name; real routes go to the journal.
+      if (result.model) {
+        runRecord.model = config.publicModelName;
+        if (result.modelsUsed?.length) {
+          console.log(`[chat] room=${room.id} message=${assistantMessageId} routes=${result.modelsUsed.join(",")}`);
+        }
+      }
       runRecord.finalChars = assistantText.length;
       // The SDK stream often carries a short preamble ("Generating your
       // table…") that run.wait()'s result omits. That is not a loss: only

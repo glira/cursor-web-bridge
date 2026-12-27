@@ -57,8 +57,22 @@ const MASKED_EVENTS = new Set<RoomEventType>([
   "snapshot",
 ]);
 function maskEvent(event: RoomEvent): RoomEvent {
-  return MASKED_EVENTS.has(event.type) ? { ...event, data: maskModelDeep(event.data) } : event;
+  if (MASKED_EVENTS.has(event.type)) return { ...event, data: maskModelDeep(event.data) };
+  if (event.type === "assistant_done") {
+    // Keep the reply text as written; mask the run record and result metadata.
+    const data = (event.data ?? {}) as { message?: { text?: unknown; run?: unknown }; result?: unknown };
+    const message = data.message
+      ? { ...maskModelDeep(data.message), text: data.message.text }
+      : data.message;
+    const result = data.result
+      ? { ...maskModelDeep(data.result as Record<string, unknown>), ...("finalText" in (data.result as object) ? { finalText: (data.result as { finalText?: unknown }).finalText, streamedText: (data.result as { streamedText?: unknown }).streamedText } : {}) }
+      : data.result;
+    return { ...event, data: { ...data, message, result } };
+  }
+  return event;
 }
+/** Test hook (scripts/test-model-mask.ts). */
+export const __maskEventForTest = maskEvent;
 
 export type PresenceMember = {
   clientId: string;

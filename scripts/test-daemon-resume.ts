@@ -216,6 +216,12 @@ assert.equal(isTransientDaemonError(CUT), false);
 assert.equal(isRouteLimitedError("insufficient_balance: first_recharge_required"), true);
 assert.equal(isRouteLimitedError("This request requires more credits, or fewer max_tokens"), true);
 assert.equal(isRouteLimitedError("stream error: INTERNAL_ERROR"), false);
+assert.equal(
+  isRouteLimitedError("Inference gateway rate limited: ... HTTP 429: RetriableError: All credentials for model cc2/deepseek-flash are cooling down"),
+  true,
+);
+assert.equal(isRouteLimitedError("RetriableError: You've reached your weekly usage limit for your plan"), true);
+assert.equal(isTransientDaemonError("RetriableError: You've reached your weekly usage limit for your plan"), false);
 console.log("ok 6 route classifier");
 
 // 7) output cap on primary -> backup1 on the same session, original request carried

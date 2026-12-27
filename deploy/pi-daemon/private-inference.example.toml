@@ -1,17 +1,18 @@
 # Private inference catalog for the bridge2 daemon (cliproxy, OpenAI-compatible).
 #
-# Route choice (measured 2026-12-25 on the cliproxy):
-#   mix/deepseek-flash   hard-caps every reply at 6000 output tokens, whatever
-#                        max_tokens asks for. With 100k+ context the model can
-#                        think past 6000 before writing, and the daemon fails
-#                        with "cut off at the output limit twice". Last resort.
-#   cc2/deepseek-flash   32000 tokens honored, fastest (~3s first token @96k ctx).
+# Route choice (measured on the cliproxy):
+#   amr2/deepseek-v4.1-flash  primary (2026-12-27): ~1s first token, 3.7s @96k ctx.
+#                        (amr2/deepseek-flash does not exist: model_not_found.)
 #   chutes/deepseek-v4.1-flash  32000 honored, similar speed.
 #   cc/deepseek-flash    32000 honored, slower.
+#   cc2/deepseek-flash   was primary; on 2026-12-27 hit "weekly usage limit" /
+#                        "All credentials ... cooling down" (HTTP 429).
+#   mix/deepseek-flash   hard-caps every reply at 6000 output tokens. Last resort.
 #   openrouter/*, amr/*  out of credit.
 #
-# The bridge switches route on output-limit / no-credit errors following
-# DAEMON_MODEL_FALLBACKS (default: deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix).
+# The bridge switches route on output-limit / no-credit / usage-limit errors
+# following DAEMON_MODEL_FALLBACKS
+# (default: deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-cc2,deepseek-flash-mix).
 [model_providers.cliproxy]
 base_url = "https://cliproxy.agenteconecta.store/v1"
 api_backend = "chat_completions"
@@ -22,8 +23,8 @@ default = "deepseek-flash"
 
 [model.deepseek-flash]
 model_provider = "cliproxy"
-name = "DeepSeek Flash (cliproxy cc2)"
-model = "cc2/deepseek-flash"
+name = "DeepSeek V4.1 Flash (cliproxy amr2)"
+model = "amr2/deepseek-v4.1-flash"
 context_window = 1048576
 max_completion_tokens = 32000
 vision = false
@@ -40,6 +41,14 @@ vision = false
 model_provider = "cliproxy"
 name = "DeepSeek Flash (cliproxy cc)"
 model = "cc/deepseek-flash"
+context_window = 1048576
+max_completion_tokens = 32000
+vision = false
+
+[model.deepseek-flash-cc2]
+model_provider = "cliproxy"
+name = "DeepSeek Flash (cliproxy cc2)"
+model = "cc2/deepseek-flash"
 context_window = 1048576
 max_completion_tokens = 32000
 vision = false

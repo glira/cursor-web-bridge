@@ -58,7 +58,7 @@ export const config = {
   daemonModelLabel: process.env.DAEMON_MODEL_LABEL?.trim() || "DeepSeek Flash (cliproxy)",
   // Model keys (private-inference.toml) tried in order when the current route hits
   // its output cap or runs out of credit.
-  daemonModelFallbacks: (process.env.DAEMON_MODEL_FALLBACKS ?? "deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix")
+  daemonModelFallbacks: (process.env.DAEMON_MODEL_FALLBACKS ?? "deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-cc2,deepseek-flash-mix")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),

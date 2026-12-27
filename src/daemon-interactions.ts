@@ -204,7 +204,15 @@ async function runWatch(w: RoomWatch): Promise<void> {
       }
     } catch (err) {
       if (w.abort.signal.aborted) return;
-      console.warn(`[interactions] room=${w.roomId} watch error:`, err instanceof Error ? err.message : err);
+      const msg = err instanceof Error ? err.message : String(err);
+      // The session no longer exists in the daemon (e.g. it was reset): nothing to watch.
+      // ensureSession() starts a new watcher when the room next runs a turn.
+      if (/not_found|session not found/i.test(msg)) {
+        console.log(`[interactions] room=${w.roomId} session gone, watcher stopped`);
+        if (watches.get(w.roomId) === w) watches.delete(w.roomId);
+        return;
+      }
+      console.warn(`[interactions] room=${w.roomId} watch error:`, msg);
     }
     if (w.abort.signal.aborted) return;
     const wait = reconnectMs[Math.min(attempt, reconnectMs.length - 1)] ?? 5_000;

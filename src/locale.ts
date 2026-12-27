@@ -41,7 +41,9 @@ const messages: Record<UiLocale, Record<string, string>> = {
     unknown_decision_option: "That option is not on the current card.",
     decision_click_failed: "Could not click the option in Cursor.",
     decision_sdk_unsupported:
-      "Team decisions are only available in CDP mode. SDK mode auto-runs tools.",
+      "Team decisions are only available in CDP and daemon modes. SDK mode auto-runs tools.",
+    decision_send_failed: "Could not send the choice to the agent. Try again.",
+    decision_resolved_elsewhere: "This question was already answered.",
     turn_release_sdk_unsupported:
       "Releasing the console from the panel is only available in CDP mode.",
     invalid_login: "Invalid username or password",
@@ -106,7 +108,9 @@ const messages: Record<UiLocale, Record<string, string>> = {
     unknown_decision_option: "Essa opção não está no cartão atual.",
     decision_click_failed: "Não foi possível clicar na opção no Cursor.",
     decision_sdk_unsupported:
-      "Decisões do time só existem no modo CDP. O modo SDK executa as ferramentas sozinho.",
+      "Decisões do time só existem nos modos CDP e daemon. O modo SDK executa as ferramentas sozinho.",
+    decision_send_failed: "Não foi possível enviar a escolha ao agente. Tente de novo.",
+    decision_resolved_elsewhere: "Esta pergunta já foi respondida.",
     turn_release_sdk_unsupported:
       "Liberar o console pelo painel só existe no modo CDP.",
     invalid_login: "Usuário ou senha inválidos",

@@ -1162,6 +1162,185 @@ function hideDecisionCard() {
   decisionStatus.textContent = "";
 }
 
+// ---- Agent questions (daemon backend): choose, Confirm, remembered in this browser ----
+const DECISION_STORE_PREFIX = "bridgeDecision:";
+const DECISION_STORE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function decisionStoreKey(decision) {
+  return `${DECISION_STORE_PREFIX}${currentRoom}:${decision.interactionId}`;
+}
+
+function readDecisionStore(decision) {
+  try {
+    const raw = localStorage.getItem(decisionStoreKey(decision));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDecisionStore(decision, patch) {
+  try {
+    const prev = readDecisionStore(decision) || {};
+    localStorage.setItem(
+      decisionStoreKey(decision),
+      JSON.stringify({ ...prev, ...patch, updatedAt: Date.now() }),
+    );
+  } catch {
+    /* storage full or blocked: the choice still works, it just is not remembered */
+  }
+}
+
+/** Drops remembered decisions older than 7 days (run once on page load). */
+function pruneDecisionStore() {
+  try {
+    const now = Date.now();
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(DECISION_STORE_PREFIX)) continue;
+      let at = 0;
+      try {
+        at = JSON.parse(localStorage.getItem(key) || "{}").updatedAt || 0;
+      } catch {
+        at = 0;
+      }
+      if (!at || now - at > DECISION_STORE_TTL_MS) localStorage.removeItem(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+let decisionSelection = {};
+
+function decisionQuestionsComplete(decision) {
+  return decision.questions.every((q) => (decisionSelection[q.id] || []).length > 0);
+}
+
+function decisionChoiceLabels(decision, selection) {
+  return decision.questions
+    .map((q) =>
+      q.options
+        .filter((o) => (selection[q.id] || []).includes(o.id))
+        .map((o) => o.label)
+        .join(", "),
+    )
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function renderQuestionDecision(decision) {
+  const stored = readDecisionStore(decision) || {};
+  decisionSelection = {};
+  // Restore the draft, dropping options the question no longer has.
+  for (const q of decision.questions) {
+    const saved = Array.isArray(stored.draft?.[q.id]) ? stored.draft[q.id] : [];
+    const valid = saved.filter((id) => q.options.some((o) => o.id === id));
+    if (valid.length) decisionSelection[q.id] = q.allowMultiple ? valid : [valid[0]];
+  }
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = "decision-confirm";
+  confirmBtn.textContent = t("decision.confirm");
+  const skipBtn = document.createElement("button");
+  skipBtn.type = "button";
+  skipBtn.className = "decision-skip secondary";
+  skipBtn.textContent = t("decision.skip");
+
+  const refresh = () => {
+    confirmBtn.disabled = decisionSubmitting || !decisionQuestionsComplete(decision);
+    skipBtn.disabled = decisionSubmitting;
+    for (const input of decisionOptions.querySelectorAll("input[data-q]")) {
+      input.checked = (decisionSelection[input.dataset.q] || []).includes(input.dataset.o);
+      input.disabled = decisionSubmitting;
+    }
+  };
+
+  decisionOptions.classList.add("decision-questions");
+  for (const q of decision.questions) {
+    const box = document.createElement("fieldset");
+    box.className = "decision-question";
+    if (decision.questions.length > 1 || q.prompt !== decision.prompt) {
+      const legend = document.createElement("legend");
+      legend.textContent = q.prompt;
+      box.appendChild(legend);
+    }
+    for (const option of q.options) {
+      const row = document.createElement("label");
+      row.className = "decision-choice";
+      const input = document.createElement("input");
+      input.type = q.allowMultiple ? "checkbox" : "radio";
+      input.name = `dq-${q.id}`;
+      input.dataset.q = q.id;
+      input.dataset.o = option.id;
+      input.addEventListener("change", () => {
+        const cur = decisionSelection[q.id] || [];
+        if (q.allowMultiple) {
+          decisionSelection[q.id] = input.checked ? [...cur, option.id] : cur.filter((id) => id !== option.id);
+        } else {
+          decisionSelection[q.id] = input.checked ? [option.id] : [];
+        }
+        writeDecisionStore(decision, { draft: decisionSelection });
+        refresh();
+      });
+      const text = document.createElement("span");
+      text.textContent = option.label;
+      row.append(input, text);
+      box.appendChild(row);
+    }
+    decisionOptions.appendChild(box);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "decision-actions";
+  actions.append(confirmBtn, skipBtn);
+  decisionOptions.appendChild(actions);
+
+  confirmBtn.addEventListener("click", () => {
+    if (!decisionQuestionsComplete(decision)) return;
+    void submitQuestionDecision(decision, {
+      answers: decision.questions.map((q) => ({ questionId: q.id, optionIds: decisionSelection[q.id] })),
+    }, refresh);
+  });
+  skipBtn.addEventListener("click", () => {
+    void submitQuestionDecision(decision, { skip: true }, refresh);
+  });
+  refresh();
+}
+
+async function submitQuestionDecision(decision, payload, refresh) {
+  if (decisionSubmitting) return;
+  decisionSubmitting = true;
+  decisionStatus.hidden = true;
+  refresh();
+  try {
+    const res = await fetch(`/api/decision?${roomQuery()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      location.href = "/";
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || t("decision.sendFailed"));
+    if (!payload.skip) {
+      // Confirmed: remember what this browser chose (replaces the draft).
+      writeDecisionStore(decision, {
+        confirmed: { labels: data.label || decisionChoiceLabels(decision, decisionSelection), at: Date.now() },
+        draft: undefined,
+      });
+    }
+  } catch (err) {
+    decisionSubmitting = false;
+    decisionStatus.hidden = false;
+    decisionStatus.textContent = err instanceof Error ? err.message : t("decision.sendFailed");
+    refresh();
+  }
+}
+
 function renderDecision(decision) {
   if (decisionHideTimer) {
     clearTimeout(decisionHideTimer);
@@ -1182,6 +1361,11 @@ function renderDecision(decision) {
   decisionStatus.hidden = false;
   decisionStatus.textContent = t("decision.waiting");
   decisionOptions.replaceChildren();
+  decisionOptions.classList.remove("decision-questions");
+  if (decision.interactionId && Array.isArray(decision.questions) && decision.questions.length) {
+    renderQuestionDecision(decision);
+    return;
+  }
   for (const option of decision.options) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1197,15 +1381,24 @@ function renderDecision(decision) {
 function renderDecisionResolved(data) {
   const by = typeof data?.by === "string" ? data.by : "";
   const optionId = typeof data?.optionId === "string" ? data.optionId : "";
-  const label =
-    currentDecision?.options?.find((option) => option.id === optionId)?.label || optionId;
-  for (const btn of decisionOptions.querySelectorAll("button")) {
-    btn.disabled = true;
+  const isQuestionCard = Boolean(currentDecision?.interactionId);
+  // Daemon cards report the readable choice in optionId ("skip" when skipped).
+  const label = isQuestionCard
+    ? optionId
+    : currentDecision?.options?.find((option) => option.id === optionId)?.label || optionId;
+  for (const el of decisionOptions.querySelectorAll("button, input")) {
+    el.disabled = true;
   }
   decisionSubmitting = false;
   if (!by || data?.dismissed) {
     decisionStatus.hidden = false;
     decisionStatus.textContent = t("decision.dismissed");
+  } else if (isQuestionCard && optionId === "skip") {
+    decisionStatus.hidden = false;
+    decisionStatus.textContent = t("decision.skippedBy", { name: by });
+  } else if (isQuestionCard && by === myDisplayName) {
+    decisionStatus.hidden = false;
+    decisionStatus.textContent = t("decision.youChose", { choice: label });
   } else {
     decisionStatus.hidden = false;
     decisionStatus.textContent = t("decision.resolvedBy", { name: by, choice: label });
@@ -1890,6 +2083,7 @@ async function ensureAuth() {
   }
   myClientId = data.clientId;
   myDisplayName = data.displayName;
+  pruneDecisionStore();
   myRole = data.role || "member";
   bridgeBackend = data.backend || "";
   // Agent runs (SDK or daemon) can be stopped ("Parar"); CDP only releases the window watch.

@@ -523,6 +523,71 @@ button.danger {
   font-size: 0.82rem;
 }
 
+/* Agent questions (daemon): radio/checkbox choices + Confirm/Skip */
+.decision-options.decision-questions {
+  display: block;
+}
+
+.decision-question {
+  margin: 0 0 10px;
+  padding: 0;
+  border: 0;
+}
+
+.decision-question legend {
+  padding: 0;
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.decision-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  margin: 0 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.decision-choice:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.decision-choice input {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 2px 0 0;
+}
+
+.decision-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.decision-actions button {
+  min-height: 44px;
+  flex: 1 1 auto;
+}
+
+.decision-actions .decision-skip {
+  flex: 0 1 auto;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: inherit;
+}
+
+.decision-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .bubble {
   max-width: min(720px, 92%);
   padding: 12px 14px;

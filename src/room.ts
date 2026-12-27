@@ -287,14 +287,18 @@ export function setPendingDecision(roomId: string, decision: PendingDecision | n
 
 export function claimDecision(
   roomId: string,
-  optionId: string,
+  /** CDP: the clicked button. Daemon cards validate per question beforehand (omit). */
+  optionId?: string,
 ):
   | { ok: true; decision: PendingDecision }
   | { ok: false; reason: "none" | "claimed" | "unknown" } {
   const room = runtime(roomId);
   if (!room.pendingDecision) return { ok: false, reason: "none" };
   if (room.decisionClaimed) return { ok: false, reason: "claimed" };
-  if (!room.pendingDecision.options.some((option) => option.id === optionId)) {
+  if (
+    optionId !== undefined &&
+    !room.pendingDecision.options.some((option) => option.id === optionId)
+  ) {
     return { ok: false, reason: "unknown" };
   }
   room.decisionClaimed = true;

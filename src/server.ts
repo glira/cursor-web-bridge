@@ -9,6 +9,13 @@ import { Readable } from "node:stream";
 import { config } from "./config.js";
 import { maskModelDeep, maskModelText } from "./model-mask.js";
 import {
+  respondToDecision,
+  summarizeChoice,
+  validateAnswers,
+  watchKnownRooms,
+  type DecisionAnswer,
+} from "./daemon-interactions.js";
+import {
   checkLoginRateLimit,
   clearLoginRateLimit,
   clearSessionCookie,
@@ -2109,21 +2116,83 @@ app.post("/api/publish", requireAuth, async (c) => {
 
 app.post("/api/decision", requireAuth, async (c) => {
   const user = getSessionUser(c)!;
-  if (config.backend !== "cdp") {
+  if (config.backend !== "cdp" && config.backend !== "daemon") {
     return apiError(c, "decision_sdk_unsupported", 409);
   }
 
   let optionId = "";
   let roomId = (c.req.query("room") || "").trim();
+  let answersRaw: unknown;
+  let skip = false;
   try {
-    const body = await c.req.json<{ optionId?: string; room?: string }>();
+    const body = await c.req.json<{
+      optionId?: string;
+      room?: string;
+      answers?: unknown;
+      skip?: boolean;
+    }>();
     optionId = typeof body.optionId === "string" ? body.optionId.trim() : "";
+    answersRaw = body.answers;
+    skip = body.skip === true;
     if (typeof body.room === "string" && body.room.trim()) roomId = body.room.trim();
   } catch {
     return apiError(c, "invalid_json", 400);
   }
   const room = await readyRoom(c, roomId || GENERAL_ROOM_ID);
   if (isResponse(room)) return room;
+
+  if (config.backend === "daemon") {
+    const decision = getPendingDecision(room.id);
+    if (!decision?.interactionId) return apiError(c, "no_pending_decision", 409);
+
+    let reply: { answers: DecisionAnswer[] } | { skip: true };
+    let summary = "";
+    if (skip) {
+      reply = { skip: true };
+      summary = "";
+    } else {
+      // Legacy single-button form: { optionId } answers a one-question card.
+      const rawList: unknown[] = Array.isArray(answersRaw)
+        ? answersRaw
+        : optionId && decision.questions?.length === 1
+          ? [{ questionId: decision.questions[0]!.id, optionIds: [optionId] }]
+          : [];
+      const answers: DecisionAnswer[] = rawList.map((a) => {
+        const r = (a ?? {}) as { questionId?: unknown; optionIds?: unknown };
+        return {
+          questionId: typeof r.questionId === "string" ? r.questionId : "",
+          optionIds: Array.isArray(r.optionIds) ? r.optionIds.filter((x): x is string => typeof x === "string") : [],
+        };
+      });
+      const checked = validateAnswers(decision, answers);
+      if (!checked.ok) return apiError(c, "unknown_decision_option", 400);
+      reply = { answers: checked.answers };
+      summary = summarizeChoice(decision, checked.answers);
+    }
+
+    const claim = claimDecision(room.id);
+    if (!claim.ok) {
+      return apiError(c, claim.reason === "claimed" ? "decision_already" : "no_pending_decision", 409);
+    }
+    try {
+      await respondToDecision(room.id, decision, reply);
+      clearPendingDecision(room.id, { by: user.displayName, optionId: skip ? "skip" : summary || "ok" });
+      console.log(
+        `[decision] room=${room.id} interaction=${decision.interactionId} ${skip ? "skipped" : `choice="${summary}"`} by=${user.displayName}`,
+      );
+      return c.json({ ok: true, skipped: skip, label: summary });
+    } catch (err) {
+      releaseDecisionClaim(room.id);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[decision] room=${room.id} respond failed: ${msg}`);
+      if (/already_resolved|not_found/.test(msg)) {
+        clearPendingDecision(room.id);
+        return apiError(c, "decision_resolved_elsewhere", 409);
+      }
+      return apiError(c, "decision_send_failed", 500);
+    }
+  }
+
   if (!optionId) return apiError(c, "unknown_decision_option", 400);
 
   const claim = claimDecision(room.id, optionId);
@@ -2351,6 +2420,8 @@ async function main(): Promise<void> {
       );
     }
     console.log(`[bridge] daemon -> ${config.daemonSocket} model=${config.daemonModel}`);
+    // Pending agent questions (also from turns the daemon started itself) show up as cards.
+    await watchKnownRooms();
   } else {
     // Fail loud before serving: an SDK instance with an unavailable model
     // must not start (and never silently fall back to another model).

@@ -5,10 +5,23 @@ export type DecisionOption = {
   label: string;
 };
 
+/** One multiple-choice question of an agent AskQuestion (daemon backend). */
+export type DecisionQuestion = {
+  id: string;
+  prompt: string;
+  allowMultiple: boolean;
+  options: DecisionOption[];
+};
+
 export type PendingDecision = {
   kind: DecisionKind;
   prompt: string;
+  /** CDP: the card's buttons. Daemon: options of the first question (legacy card). */
   options: DecisionOption[];
+  /** Daemon only: AskQuestion interaction this card answers. */
+  interactionId?: string;
+  title?: string;
+  questions?: DecisionQuestion[];
 };
 
 export type ConsoleChunk = {

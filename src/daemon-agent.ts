@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { config } from "./config.js";
 import { daemonClient as defaultDaemonClient, type AgentHostClient, type DaemonSessionEvent } from "./daemon-client.js";
+import { unwatchRoomInteractions, watchRoomInteractions } from "./daemon-interactions.js";
 import { maskModelText } from "./model-mask.js";
 import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
@@ -103,7 +104,10 @@ async function ensureSession(roomId: string, cwd: string): Promise<string> {
   if (known) {
     try {
       const has = await client.hasSession({ sessionId: known });
-      if (has.exists === true) return known;
+      if (has.exists === true) {
+        watchRoomInteractions(roomId, known);
+        return known;
+      }
     } catch {
       // daemon restarted without that session: create a new one below
     }
@@ -116,6 +120,7 @@ async function ensureSession(roomId: string, cwd: string): Promise<string> {
   });
   await saveSessionId(roomId, sessionId);
   console.log(`[daemon] room=${roomId} created session ${sessionId}`);
+  watchRoomInteractions(roomId, sessionId);
   return sessionId;
 }
 
@@ -285,7 +290,8 @@ async function runDaemonAttempt(params: {
           continue;
         }
         if (kind === "turnAwaitingInput") {
-          // Unrestricted permissions should never ask; surface it instead of hanging.
+          // The room's interaction watcher (daemon-interactions.ts) shows it as a
+          // decision card; here it is only recorded in the console timeline.
           h.onConsoleChunk?.({ kind: "daemon:awaiting_input", text: describe(value) });
         }
       }
@@ -546,6 +552,7 @@ export async function cancelDaemonTurn(roomId: string): Promise<boolean> {
 
 /** "Nova conversa": forget the room's session so the next turn starts fresh. */
 export async function resetDaemonSession(roomId: string): Promise<void> {
+  unwatchRoomInteractions(roomId);
   const known = await loadSessionId(roomId);
   if (known) {
     await daemonClient()

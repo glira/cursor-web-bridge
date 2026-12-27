@@ -32,6 +32,14 @@ export type AgentHostClient = {
   pushAgentHostSessionPermissions: (req: Record<string, unknown>) => Promise<unknown>;
   sendMessage: (req: Record<string, unknown>) => Promise<{ turnId: string }>;
   interruptTurn: (req: Record<string, unknown>) => Promise<unknown>;
+  /** Streams the session's pending interactions (AskQuestion etc.): snapshot, then full state updates. */
+  watchSessionInteractions: (
+    req: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) => AsyncIterable<unknown>;
+  respondToInteraction: (req: Record<string, unknown>) => Promise<{ status?: number } & Record<string, unknown>>;
+  cancelQueuedTurn: (req: Record<string, unknown>) => Promise<unknown>;
+  listQueuedTurns: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
   attachSession: (
     req: Record<string, unknown>,
     options?: { signal?: AbortSignal },

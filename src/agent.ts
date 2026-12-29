@@ -4,6 +4,7 @@ import { Agent, Cursor, CursorAgentError, type SDKAgent, type SDKConnectionState
 import { config } from "./config.js";
 import { runCdpChatTurn } from "./cdp/bridge.js";
 import { cancelDaemonTurn, resetDaemonSession, runDaemonChatTurn } from "./daemon-agent.js";
+import { journalModelLabel } from "./model-mask.js";
 import { installRoomRules } from "./room-rules.js";
 import type { StreamHandlers } from "./types.js";
 
@@ -229,11 +230,8 @@ export async function validateSdkModel(): Promise<void> {
       );
     }
   }
-  console.log(
-    `[agent] model ok id=${config.cursorModel} params=${
-      config.cursorModelParams.map((p) => `${p.id}=${p.value}`).join(",") || "-"
-    }`,
-  );
+  // Journal shows only the cosmetic name; the real id/params live in the .env.
+  console.log(`[agent] model ok id=${journalModelLabel()}`);
 }
 
 function agentFileFor(roomId: string): string {
@@ -449,7 +447,7 @@ export async function runChatTurn(opts: {
     const cancelState = { cancelled: false };
     entry.cancelState = cancelState;
     console.log(`[agent] room=${roomId} run started agentId=${entry.agent.agentId} runId=${run.id}`);
-    opts.handlers.onStatus(`sdk run=${run.id}`);
+    opts.handlers.onStatus(`sdk run=${run.id} model=${config.publicModelName}`);
     opts.handlers.onRunInfo?.({
       phase: "recebida",
       agentId: entry.agent.agentId,
@@ -594,7 +592,7 @@ export async function runChatTurn(opts: {
       entry.run = run;
       runIds.push(run.id);
       console.log(`[agent] room=${roomId} resumeTurn attempt=${resumeAttempts} newRun=${run.id}`);
-      opts.handlers.onStatus(`sdk resumed run=${run.id}`);
+      opts.handlers.onStatus(`sdk resumed run=${run.id} model=${config.publicModelName}`);
       opts.handlers.onConnection?.({
         phase: "resume-started",
         attempt: resumeAttempts,

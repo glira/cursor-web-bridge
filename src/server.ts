@@ -7,7 +7,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { config } from "./config.js";
-import { maskModelDeep, maskModelText } from "./model-mask.js";
+import { journalModelLabel, maskingEnabled, maskModelDeep, maskModelText } from "./model-mask.js";
 import {
   respondToDecision,
   summarizeChoice,
@@ -609,8 +609,9 @@ app.get("/api/health", async (c) => {
       ok,
       backend: "sdk",
       cwd: config.cursorCwd,
-      model: config.cursorModel,
-      modelParams: config.cursorModelParams,
+      // Cosmetic name only; the real CURSOR_MODEL/params stay in the .env.
+      model: config.publicModelName,
+      modelLabel: config.publicModelName,
       rooms: rooms.map((room) => ({
         id: room.id,
         title: room.cdpTitle,
@@ -940,7 +941,7 @@ app.get("/api/console/download", requireAuth, async (c) => {
   try {
     // daemon: the .log is a text timeline; mask model/route names (also in
     // logs written before masking existed). Answers/zips stream unchanged.
-    if (config.backend === "daemon" && format === "log") {
+    if (maskingEnabled() && format === "log") {
       const text = await readFile(resolved.path, "utf8");
       return new Response(maskModelText(text), {
         headers: {
@@ -1656,7 +1657,7 @@ app.post("/api/chat", requireAuth, async (c) => {
       runRecord.agentId = result.agentId ?? runRecord.agentId;
       runRecord.runId = result.runId ?? runRecord.runId;
       // Users only ever see the cosmetic name; real routes go to the journal.
-      if (result.model) {
+      if (result.model || config.backend === "sdk") {
         runRecord.model = config.publicModelName;
         if (result.modelsUsed?.length) {
           console.log(`[chat] room=${room.id} message=${assistantMessageId} routes=${result.modelsUsed.join(",")}`);
@@ -2419,7 +2420,7 @@ async function main(): Promise<void> {
         `[bridge] daemon not ready on ${config.daemonSocket}: ${daemon.error ?? "local loop disabled"}`,
       );
     }
-    console.log(`[bridge] daemon -> ${config.daemonSocket} model=${config.daemonModel}`);
+    console.log(`[bridge] daemon -> ${config.daemonSocket} model=${journalModelLabel()}`);
     // Pending agent questions (also from turns the daemon started itself) show up as cards.
     await watchKnownRooms();
   } else {
@@ -2427,11 +2428,7 @@ async function main(): Promise<void> {
     // must not start (and never silently fall back to another model).
     await validateSdkModel();
     console.log(`[bridge] cwd agent -> ${config.cursorCwd}`);
-    console.log(
-      `[bridge] sdk model -> ${config.cursorModel} params=${
-        config.cursorModelParams.map((p) => `${p.id}=${p.value}`).join(",") || "-"
-      }`,
-    );
+    console.log(`[bridge] sdk model -> ${journalModelLabel()}`);
   }
   console.log(`[bridge] starting on http://${config.bindHost}:${config.port}`);
 

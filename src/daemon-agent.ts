@@ -59,7 +59,7 @@ export function isTransientDaemonError(message: string | undefined): boolean {
  * route cannot help; the next route in DAEMON_MODEL_FALLBACKS might.
  */
 const ROUTE_LIMITED_RE =
-  /output limit|OutputTokensLimitExceeded|max output tokens|insufficient_balance|requires more credits|first_recharge_required|can only afford|quota|billing|usage limit|All credentials for model|model_cooldown|credentials? (are|is) (exhausted|cooling|unavailable)/i;
+  /output limit|OutputTokensLimitExceeded|max output tokens|insufficient_balance|insufficient credits?|no credits?|payment required|\b402\b|requires more credits|first_recharge_required|can only afford|quota|billing|usage limit|All credentials for model|model_cooldown|credentials? (are|is) (exhausted|cooling|unavailable)|auth_unavailable|no auth available/i;
 export function isRouteLimitedError(message: string | undefined): boolean {
   return Boolean(message && ROUTE_LIMITED_RE.test(message));
 }

@@ -222,6 +222,10 @@ assert.equal(
 );
 assert.equal(isRouteLimitedError("RetriableError: You've reached your weekly usage limit for your plan"), true);
 assert.equal(isTransientDaemonError("RetriableError: You've reached your weekly usage limit for your plan"), false);
+assert.equal(isRouteLimitedError("HTTP 402 Payment Required: insufficient credit"), true);
+assert.equal(isRouteLimitedError("no credits available on this route"), true);
+assert.equal(isRouteLimitedError("auth_unavailable: no auth available (providers=cursor)"), true);
+assert.equal(isTransientDaemonError("HTTP 402 Payment Required"), false);
 console.log("ok 6 route classifier");
 
 // 7) output cap on primary -> backup1 on the same session, original request carried

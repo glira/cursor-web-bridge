@@ -55,9 +55,15 @@ rota principal é `cc2/deepseek-flash` com `max_completion_tokens = 32000`
 (medido: 32000 entregues por inteiro em cc2, chutes e cc).
 
 Se uma rota bater no limite de saída ou ficar sem saldo, a ponte troca sozinha
-para a próxima de `DAEMON_MODEL_FALLBACKS` (padrão
-`deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-mix`) e continua na mesma
-sessão. O painel mostra "Modelo:" e as rotas tentadas nos detalhes da execução.
+para a próxima de `DAEMON_MODEL_FALLBACKS` (produção:
+`deepseek-v41-chutes,deepseek-flash-cc,grok-low-cursor,grok-low`) e continua na
+mesma sessão — sem precisar de ninguém online. Isso cobre erro de teto de
+saída, `402`/payment required, sem crédito, cota/limite de uso e
+`auth_unavailable`. Erro de rede/5xx transitório **não** troca de rota: retoma
+na mesma até `DAEMON_RESUME_MAX`. As rotas Grok `low` são o último recurso
+quando o DeepSeek acaba: limitam o raciocínio interno, mas via cliproxy não
+devolvem `usage`, então o gasto delas não é mensurável por essa via. O painel
+mostra "Modelo:" e as rotas tentadas nos detalhes da execução.
 O catálogo de produção é `private-inference.example.toml` (o deploy copia).
 
 ## Permissões das sessões

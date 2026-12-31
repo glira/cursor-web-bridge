@@ -10,9 +10,14 @@
 #   mix/deepseek-flash   hard-caps every reply at 6000 output tokens. Last resort.
 #   openrouter/*, amr/*  out of credit.
 #
+#   grok-4.7-low (cursor/* and bare): fallback when DeepSeek routes run out of
+#                        credit. "low" caps internal reasoning. Via cliproxy it
+#                        answers but returns no "usage", so spend is unmeasurable
+#                        here. (amr2/grok-4.7-low does not exist.)
+#
 # The bridge switches route on output-limit / no-credit / usage-limit errors
 # following DAEMON_MODEL_FALLBACKS
-# (default: deepseek-v41-chutes,deepseek-flash-cc,deepseek-flash-cc2,deepseek-flash-mix).
+# (production: deepseek-v41-chutes,deepseek-flash-cc,grok-low-cursor,grok-low).
 [model_providers.cliproxy]
 base_url = "https://cliproxy.agenteconecta.store/v1"
 api_backend = "chat_completions"
@@ -59,4 +64,20 @@ name = "DeepSeek Flash (cliproxy mix)"
 model = "mix/deepseek-flash"
 context_window = 1048576
 max_completion_tokens = 6000
+vision = false
+
+[model.grok-low-cursor]
+model_provider = "cliproxy"
+name = "Grok 4.7 Low (cliproxy cursor)"
+model = "cursor/grok-4.7-low"
+context_window = 1000000
+max_completion_tokens = 16000
+vision = false
+
+[model.grok-low]
+model_provider = "cliproxy"
+name = "Grok 4.7 Low (cliproxy)"
+model = "grok-4.7-low"
+context_window = 1000000
+max_completion_tokens = 16000
 vision = false

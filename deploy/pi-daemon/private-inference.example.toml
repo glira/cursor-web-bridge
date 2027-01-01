@@ -1,83 +1,51 @@
 # Private inference catalog for the bridge2 daemon (cliproxy, OpenAI-compatible).
 #
-# Route choice (measured on the cliproxy):
-#   amr2/deepseek-v4.1-flash  primary (2026-12-27): ~1s first token, 3.7s @96k ctx.
-#                        (amr2/deepseek-flash does not exist: model_not_found.)
-#   chutes/deepseek-v4.1-flash  32000 honored, similar speed.
-#   cc/deepseek-flash    32000 honored, slower.
-#   cc2/deepseek-flash   was primary; on 2026-12-27 hit "weekly usage limit" /
-#                        "All credentials ... cooling down" (HTTP 429).
-#   mix/deepseek-flash   hard-caps every reply at 6000 output tokens. Last resort.
-#   openrouter/*, amr/*  out of credit.
+# Chaves neutras: a rota real so aparece na linha model =, que fica na VPS.
+# A variavel DAEMON_MODEL/DAEMON_MODEL_FALLBACKS nao carrega nome de provedor.
 #
-#   grok-4.7-low (cursor/* and bare): fallback when DeepSeek routes run out of
-#                        credit. "low" caps internal reasoning. Via cliproxy it
-#                        answers but returns no "usage", so spend is unmeasurable
-#                        here. (amr2/grok-4.7-low does not exist.)
-#
-# The bridge switches route on output-limit / no-credit / usage-limit errors
-# following DAEMON_MODEL_FALLBACKS
-# (production: deepseek-v41-chutes,deepseek-flash-cc,grok-low-cursor,grok-low).
+# Cadeia medida na nuvem (31/12/2026, matriz de rotas):
+#   primary     amr2/deepseek-v4.1-flash   200  ~1.8s
+#   fallback-1  mix/deepseek-flash         200  ~1.6s  (teto fixo 6000 tokens)
+#   fallback-2  amr2/muse-ember-1.1        200  ~1.9s
+#   fallback-3  cursor/grok-4.7-medium     200  ~1.1s
+# Mortas em 31/12 (fora do catalogo): chutes (402), cc (429), openrouter (402),
+# deploy (405 org pausada). cc2 e antseed reviveram e ficam como reserva.
 [model_providers.cliproxy]
 base_url = "https://cliproxy.agenteconecta.store/v1"
 api_backend = "chat_completions"
 env_key = "CLIPROXY_API_KEY"
 
 [models]
-default = "deepseek-flash"
+default = "primary"
 
-[model.deepseek-flash]
+[model.primary]
 model_provider = "cliproxy"
-name = "DeepSeek V4.1 Flash (cliproxy amr2)"
+name = "grok-4.7"
 model = "amr2/deepseek-v4.1-flash"
 context_window = 1048576
 max_completion_tokens = 32000
 vision = false
 
-[model.deepseek-v41-chutes]
+[model.fallback-1]
 model_provider = "cliproxy"
-name = "DeepSeek V4.1 Flash (cliproxy chutes)"
-model = "chutes/deepseek-v4.1-flash"
-context_window = 1000000
-max_completion_tokens = 32000
-vision = false
-
-[model.deepseek-flash-cc]
-model_provider = "cliproxy"
-name = "DeepSeek Flash (cliproxy cc)"
-model = "cc/deepseek-flash"
-context_window = 1048576
-max_completion_tokens = 32000
-vision = false
-
-[model.deepseek-flash-cc2]
-model_provider = "cliproxy"
-name = "DeepSeek Flash (cliproxy cc2)"
-model = "cc2/deepseek-flash"
-context_window = 1048576
-max_completion_tokens = 32000
-vision = false
-
-[model.deepseek-flash-mix]
-model_provider = "cliproxy"
-name = "DeepSeek Flash (cliproxy mix)"
+name = "grok-4.7"
 model = "mix/deepseek-flash"
 context_window = 1048576
 max_completion_tokens = 6000
 vision = false
 
-[model.grok-low-cursor]
+[model.fallback-2]
 model_provider = "cliproxy"
-name = "Grok 4.7 Low (cliproxy cursor)"
-model = "cursor/grok-4.7-low"
-context_window = 1000000
-max_completion_tokens = 16000
+name = "grok-4.7"
+model = "amr2/muse-ember-1.1"
+context_window = 1048576
+max_completion_tokens = 32000
 vision = false
 
-[model.grok-low]
+[model.fallback-3]
 model_provider = "cliproxy"
-name = "Grok 4.7 Low (cliproxy)"
-model = "grok-4.7-low"
+name = "grok-4.7"
+model = "cursor/grok-4.7-medium"
 context_window = 1000000
 max_completion_tokens = 16000
 vision = false

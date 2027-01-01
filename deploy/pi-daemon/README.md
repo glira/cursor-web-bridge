@@ -48,23 +48,43 @@ retomados. Teste offline: `npx tsx scripts/test-daemon-resume.ts`.
 
 ## Rotas e teto de saída
 
-`mix/deepseek-flash` corta toda resposta em 6000 tokens de saída (teto fixo do
-cliproxy). Com contexto grande, o deepseek pode pensar mais que isso antes de
-escrever, e o daemon falha com "cut off at the output limit twice". Por isso a
-rota principal é `cc2/deepseek-flash` com `max_completion_tokens = 32000`
-(medido: 32000 entregues por inteiro em cc2, chutes e cc).
+O catálogo usa **chaves neutras**: a variável do bridge só diz `primary` e
+`fallback-N`, e a rota real só aparece na linha `model =` do toml, que fica na
+VPS. Todas as entradas têm `name = "grok-4.7"`, o nome cosmético mostrado ao
+cliente.
+
+Cadeia de produção (medida na nuvem em 31/12/2026 com
+`scripts/e2e/route-matrix.mjs`):
+
+| Chave | Rota real | Teto de saída |
+|---|---|---|
+| `primary` | `amr2/deepseek-v4.1-flash` | 32000 |
+| `fallback-1` | `mix/deepseek-flash` | 6000 (teto fixo do cliproxy) |
+| `fallback-2` | `amr2/muse-ember-1.1` | 32000 |
+| `fallback-3` | `cursor/grok-4.7-medium` | 16000 |
+
+`.env` da ponte: `BRIDGE_BACKEND=daemon`, `DAEMON_MODEL=primary`,
+`DAEMON_MODEL_FALLBACKS=fallback-1,fallback-2,fallback-3`,
+`DAEMON_MODEL_LABEL=grok-4.7`.
+
+Fora do catálogo em 31/12: `chutes` (402 sem saldo), `cc` (429),
+`openrouter` (402) e `deploy` (405, organização pausada). `cc2` e `antseed`
+voltaram a responder e ficam como reserva.
 
 Se uma rota bater no limite de saída ou ficar sem saldo, a ponte troca sozinha
-para a próxima de `DAEMON_MODEL_FALLBACKS` (produção:
-`deepseek-v41-chutes,deepseek-flash-cc,grok-low-cursor,grok-low`) e continua na
-mesma sessão — sem precisar de ninguém online. Isso cobre erro de teto de
-saída, `402`/payment required, sem crédito, cota/limite de uso e
-`auth_unavailable`. Erro de rede/5xx transitório **não** troca de rota: retoma
-na mesma até `DAEMON_RESUME_MAX`. As rotas Grok `low` são o último recurso
-quando o DeepSeek acaba: limitam o raciocínio interno, mas via cliproxy não
-devolvem `usage`, então o gasto delas não é mensurável por essa via. O painel
-mostra "Modelo:" e as rotas tentadas nos detalhes da execução.
-O catálogo de produção é `private-inference.example.toml` (o deploy copia).
+para a próxima de `DAEMON_MODEL_FALLBACKS` e continua na mesma sessão — sem
+precisar de ninguém online. Isso cobre erro de teto de saída,
+`402`/payment required, sem crédito, cota/limite de uso e `auth_unavailable`.
+Erro de rede/5xx transitório **não** troca de rota: retoma na mesma até
+`DAEMON_RESUME_MAX`. O `mix` é o 2º e não o 1º por causa do teto de 6000.
+
+Para conferir a cadeia: `BASE_URL=https://cliproxy.agenteconecta.store/v1
+API_KEY=... node scripts/e2e/route-matrix.mjs`.
+
+**Alias cosmético no cliproxy:** `mix/grok-4.7` é alias de
+`deepseek-v4.1-flash` do provedor `amr-link-2` (o mesmo upstream de
+`mix/deepseek-flash`), com o mesmo teto de 6000. Não é Grok. No painel de custo
+ele aparece como consumo do AMR-Link 2.
 
 ## Permissões das sessões
 

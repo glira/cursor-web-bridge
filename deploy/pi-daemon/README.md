@@ -86,6 +86,24 @@ API_KEY=... node scripts/e2e/route-matrix.mjs`.
 `mix/deepseek-flash`), com o mesmo teto de 6000. Não é Grok. No painel de custo
 ele aparece como consumo do AMR-Link 2.
 
+### Resumo automático da conversa (patch 3)
+
+O catálogo private-inference do daemon montava a tentativa com
+`supportsSelfSummary:false` e sem configuração de resumo: a conversa nunca era
+compactada e crescia até o provedor recusar ("request rejected by model
+provider"). Em 01/01/2027 a sala `savio` chegou a 1.048.320 de 1.048.576 tokens
+de entrada (17,6 MB de estado) e todo turno passou a falhar na primeira chamada.
+
+O `/*[CD2-PI-SUMMARY]*/` do `build-patch.py` liga o resumo do próprio modelo
+(flavor `generic`) e dispara a compactação com **60%** da janela
+(`SUMMARY_FRACTION`), em vez de 90%. Sobra espaço para o resumo e a resposta, e
+o corpo da requisição fica bem abaixo dos ~10 MB em que o upstream recusa.
+
+Testado em daemon isolado com janela de 40k: 3 resumos feitos, nenhuma recusa;
+depois do resumo o agente lembrou o primeiro pedido e a resposta, e seguiu
+rodando ferramentas. O journal mostra `Persisted completed summarization`
+quando compacta.
+
 ## Permissões das sessões
 
 A ponte envia, em cada turno, `approvalMode=UNRESTRICTED` e sandbox

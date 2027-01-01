@@ -17,7 +17,18 @@ the turn with retryStopReason=retries_disabled. Turning it on lets the
 daemon's own retry policy (caps, backoff, retries-without-progress limit)
 resume the model call.
 
-Both patches are idempotent: running on an already patched bundle is a no-op
+Patch 3 [CD2-PI-SUMMARY]: the private-inference session factory builds its
+attempt with supportsSelfSummary:false and no summarization config, so a long
+conversation is never compacted. It grows until the provider rejects the
+request ("request rejected by model provider" at ~1.048M of 1.048M tokens).
+Turning supportsSelfSummary on gives the local loop a self-summarizer (the
+main model summarizes the conversation, generic flavor) that the orchestrator
+triggers at a fraction of the context window. The fraction is also lowered
+from 0.9 to SUMMARY_FRACTION so there is room for the summary itself and for
+the reply, and so the request body stays well below the ~10 MB where the
+cliproxy upstreams start rejecting.
+
+All patches are idempotent: running on an already patched bundle is a no-op
 for the parts already applied.
 
 usage: build-patch.py <source daemon.cjs> <out daemon.cjs>
@@ -26,6 +37,9 @@ import sys
 
 LOCAL_MARK = "/*[CD2-PI-LOCAL]*/"
 RETRY_MARK = "/*[CD2-PI-RETRY]*/"
+SUMMARY_MARK = "/*[CD2-PI-SUMMARY]*/"
+# Fraction of the context window at which the conversation is summarized.
+SUMMARY_FRACTION = ".6"
 
 
 def patch_admission(s: str) -> str:
@@ -80,11 +94,35 @@ def patch_retries(s: str) -> str:
     return s.replace(anchor, "enableAgentRetries:()=>true" + RETRY_MARK + ",")
 
 
+def patch_summary(s: str) -> str:
+    if SUMMARY_MARK in s:
+        print("summary: already patched")
+        return s
+    edits = [
+        # private-inference attempt: enable the local self-summarizer
+        (
+            "attempt:{resolvedModel:requestedModel,supportsSelfSummary:false,",
+            "attempt:{resolvedModel:requestedModel,supportsSelfSummary:true" + SUMMARY_MARK + ",",
+        ),
+        # orchestrator trigger: fraction of the window
+        ("windowFractions.push(.9)", "windowFractions.push(" + SUMMARY_FRACTION + ")"),
+        # self-summary check uses the same fraction
+        ("Math.floor(tokenDetails.maxTokens*.9)", "Math.floor(tokenDetails.maxTokens*" + SUMMARY_FRACTION + ")"),
+    ]
+    for old, new in edits:
+        n = s.count(old)
+        if n != 1:
+            sys.exit(f"[error] summary anchor count = {n} (expected 1): {old}")
+        s = s.replace(old, new)
+    print(f"summary: patched (fraction {SUMMARY_FRACTION})")
+    return s
+
+
 def main() -> None:
     src_path, out_path = sys.argv[1], sys.argv[2]
     s = open(src_path, encoding="utf-8").read()
-    s = patch_retries(patch_admission(s))
-    if LOCAL_MARK not in s or RETRY_MARK not in s:
+    s = patch_summary(patch_retries(patch_admission(s)))
+    if LOCAL_MARK not in s or RETRY_MARK not in s or SUMMARY_MARK not in s:
         sys.exit("[error] markers missing after patch")
     open(out_path, "w", encoding="utf-8").write(s)
     print("built", out_path)

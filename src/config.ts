@@ -68,6 +68,9 @@ export const config = {
   daemonModelRetries: Math.max(1, Math.min(20, Number(process.env.DAEMON_MODEL_RETRIES ?? 6) || 6)),
   // Times the bridge resumes a daemon turn that died on a transient model/gateway error.
   daemonResumeMax: Math.max(0, Math.min(5, Number(process.env.DAEMON_RESUME_MAX ?? 3) || 0)),
+  // Answer the daemon's exec approvals (delete, MCP, …) automatically: rooms run
+  // tools without asking. "false" shows them as an Allow/Deny card instead.
+  daemonAutoApprove: (process.env.DAEMON_AUTO_APPROVE ?? "true").trim().toLowerCase() !== "false",
   cursorApiKey: optional("CURSOR_API_KEY") || "",
   cursorCwd,
   cursorModel: process.env.CURSOR_MODEL?.trim() || "muse-ember-1.1",

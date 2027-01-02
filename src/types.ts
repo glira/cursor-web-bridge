@@ -18,10 +18,12 @@ export type PendingDecision = {
   prompt: string;
   /** CDP: the card's buttons. Daemon: options of the first question (legacy card). */
   options: DecisionOption[];
-  /** Daemon only: AskQuestion interaction this card answers. */
+  /** Daemon only: AskQuestion (or exec approval) interaction this card answers. */
   interactionId?: string;
   title?: string;
   questions?: DecisionQuestion[];
+  /** Daemon only: "ask" = AskQuestion, "exec" = tool approval (shell/edit/delete/mcp). */
+  interactionKind?: "ask" | "exec";
 };
 
 export type ConsoleChunk = {
